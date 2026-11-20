@@ -29012,12 +29012,8 @@ changes. No stdlib edits.
   UInt16 tuples in lazy and eager HIR. The previous S1 fails the first
   array-size assertion.
 - An extra Crystal 1.22.3 comparison also agrees for a UInt16 enum tuple.
-  The old and new Adamas binaries still give different sizes from Crystal
-  for arrays of Symbol, Int128, nested Tuple and NamedTuple elements.
-- [ ] Preserve addressable local storage for `pointerof(array)`. A local
-  StaticArray lowered as a pointer currently exposes its pointer slot.
-  Writing through the resulting address can overwrite the slot. The
-  field-layout fixture uses the standard StaticArray buffer accessor.
+  At this checkpoint the Adamas binaries still differ from Crystal for
+  arrays of Symbol, Int128, nested Tuple and NamedTuple elements.
 - S1 → S2 at source seal
   `67d90fb9be0e3b1d0bca82df3fe0af3d7872366b3d617c2a5a7d578089e18e42`
   reaches the existing pending `CLI#run_check` result on installed 1.22.3
@@ -29026,6 +29022,20 @@ changes. No stdlib edits.
   `IO::ARGF#read(Slice(UInt8))` virtual target error on the previous S1
   and the candidate S1. It passes the preceding no-prelude geometry
   checks with both compilers.
+- [x] Use Symbol's scalar alignment in tuple element geometry and publish
+  the exact MIR layout for a scalar tuple StaticArray even when its
+  generic ClassInfo has not materialized. An addressable allocation then
+  uses inline value storage in place of an Array header and pointer slot.
+- Crystal 1.22.3 and eager and lazy HIR match for size, offset and raw
+  element writes through `pointerof` for the Symbol case. The previous
+  dev compiler fails the first Symbol array size assertion. The Int32
+  and UInt16 buffer-access cases still pass.
+- S1 → S2 at source seal
+  `1fd65ab2d5d0988fb0b6220c508b50e0ed0e3f21900a9df10cb2c9b97303472c`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (252.03s) and bundled 1.18.2 (312.47s). Neither run produces S2.
+- [ ] Compare wider or nested tuple layouts and addressable array storage
+  for element types outside the flat scalar tuple contract.
 
 ### Braced tuple type names (2026-11-20)
 

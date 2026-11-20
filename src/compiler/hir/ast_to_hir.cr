@@ -67774,7 +67774,7 @@ module Adamas::HIR
         case et
         when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8, TypeRef::INT16,
              TypeRef::UINT16, TypeRef::INT32, TypeRef::UINT32, TypeRef::FLOAT32,
-             TypeRef::CHAR, TypeRef::INT64, TypeRef::UINT64, TypeRef::FLOAT64,
+             TypeRef::CHAR, TypeRef::SYMBOL, TypeRef::INT64, TypeRef::UINT64, TypeRef::FLOAT64,
              TypeRef::INT128, TypeRef::UINT128
           true
         else

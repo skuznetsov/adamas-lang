@@ -4037,7 +4037,31 @@ module Adamas
           idx += 1
         end
 
+        register_static_array_tuple_types(type_descriptors)
         refresh_container_element_types(type_descriptors)
+      end
+
+      # A StaticArray descriptor can exist before a generic ClassInfo is
+      # materialized. Publish the exact MIR value type once its tuple element
+      # has a layout, so an addressable allocation cannot become ArrayNew.
+      private def register_static_array_tuple_types(type_descriptors : ::Array(Adamas::HIR::TypeDescriptor)) : Nil
+        type_descriptors.each_with_index do |desc, index|
+          next unless desc.kind.array? && desc.name.starts_with?("StaticArray(")
+
+          hir_ref = Adamas::HIR::TypeRef.new(Adamas::HIR::TypeRef::FIRST_USER_TYPE + index.to_u32)
+          mir_ref = convert_type(hir_ref)
+          next if @mir_module.type_registry.get(mir_ref)
+          next unless element_ref = desc.type_params.first?
+          next unless elem_type = @mir_module.type_registry.get(convert_type(element_ref))
+          next unless small_scalar_tuple_type?(elem_type)
+
+          count = static_array_count_from_name(desc.name)
+          next unless count > 0_u64 && count <= UInt64::MAX // elem_type.size
+
+          @mir_module.type_registry.create_type_with_id(
+            mir_ref.id, TypeKind::Struct, desc.name, elem_type.size * count, elem_type.alignment
+          )
+        end
       end
 
       private def refresh_container_element_types(type_descriptors : ::Array(Adamas::HIR::TypeDescriptor)) : Nil
