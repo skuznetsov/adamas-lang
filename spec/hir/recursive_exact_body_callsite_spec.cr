@@ -18,7 +18,7 @@ private record ActiveBodyOwnerObservation,
 
 class Adamas::HIR::AstToHir
   def __test_install_active_body_owner(target : String) : {Bool, Function, String, CallsiteArgs, ForceLowerReplayCapture}
-    function = @module.function_by_name(target).not_nil!
+    function = @module.function_by_name(target) || raise "missing checked HIR function #{target}"
     registry_name = @function_defs.has_key?(target) ? target : strip_type_suffix(target)
     definition = @function_defs[registry_name].not_nil!
     arena = @function_def_arenas[registry_name].not_nil!
@@ -212,7 +212,11 @@ class Adamas::HIR::AstToHir
     !active_force_lower_source_current?(target, capture.binding.not_nil!)
   end
 
-  def __test_recursive_result_dependencies(target : String, current_body : Bool = true) : Set(String)
+  def __test_recursive_result_dependencies(
+    target : String,
+    change : Symbol = :none,
+    consumer : String = target,
+  ) : Set(String)
     retained, function, registry_name, _ordinary, capture = __test_install_active_body_owner(target)
     retained.should be_true
     replay = capture.binding.not_nil!
@@ -222,14 +226,34 @@ class Adamas::HIR::AstToHir
     dependencies = Set(String).new
     dependencies << child
     @force_lower_provisional_dependencies[target] = dependencies
-    capture.active_body = nil unless current_body
-    ctx = LoweringContext.new(function, @module, source_arena)
+    case change
+    when :missing_source
+      capture.source = nil
+    when :foreign_definition
+      foreign = @function_defs.values.find { |definition| !definition.same?(source_def) }.not_nil!
+      capture.source = ForceLowerExactSourceBinding.new(foreign, source_arena, registry_name)
+    when :foreign_arena
+      capture.source = ForceLowerExactSourceBinding.new(
+        source_def, Adamas::Compiler::Frontend::AstArena.new, registry_name,
+      )
+    when :replaced_function
+      @module.remove_function(target).should be_true
+      replacement = @module.create_function(target, function.return_type)
+      function.params.each do |param|
+        replacement.add_param(param.name, param.type, param.is_block)
+      end
+    end
+
+    caller = consumer == target ? function : @module.function_by_name(consumer).not_nil!
+    ctx = LoweringContext.new(caller, @module, source_arena)
+    facts_before = function.source_return_value_facts.try(&.dup)
 
     record_force_lower_result_dependency(
       ctx, target, source_def, 0, source_def, source_arena, registry_name,
     )
 
-    dependencies
+    function.source_return_value_facts.should eq(facts_before)
+    @force_lower_provisional_dependencies[consumer]
   end
 end
 
@@ -244,6 +268,9 @@ private def recursive_exact_body_replay_converter : {Adamas::HIR::AstToHir, Stri
     class RecursiveBodyConcreteStream < RecursiveBodyBaseStream
     end
 
+    struct RecursiveBodyEdgeBox
+    end
+
     class RecursiveBodyNode
       def emit(io : RecursiveBodyBaseStream, again : Bool) : Nil
         if again
@@ -251,6 +278,11 @@ private def recursive_exact_body_replay_converter : {Adamas::HIR::AstToHir, Stri
           RecursiveBodyNestedCaller.new.dispatch(self, io)
         end
         io.flush
+      end
+
+      def make_edge_box(again : Bool) : RecursiveBodyEdgeBox
+        return make_edge_box(false) if again
+        RecursiveBodyEdgeBox.new
       end
     end
 
@@ -288,6 +320,8 @@ private def recursive_exact_body_replay_converter : {Adamas::HIR::AstToHir, Stri
     end
 
     RecursiveBodyStarter.new.start(RecursiveBodyChildNode.new)
+    RecursiveBodyNode.new.emit(RecursiveBodyBaseStream.new, false)
+    RecursiveBodyNode.new.make_edge_box(true)
     RecursiveBodyLookup.new.lookup(true)
     RecursiveBodyLookup.new.lookup_defaulted
     CRYSTAL
@@ -397,12 +431,32 @@ describe "active exact-body callsite ownership" do
 
     converter, _ = recursive_exact_body_replay_converter
     target = converter.spec_recursive_replay_target("RecursiveBodyLookup#lookup_defaulted", [Adamas::HIR::TypeRef::BOOL])
-    converter.__test_recursive_result_dependencies(target, current_body: false).should eq(Set{target, "#{target}#pending-child"})
+    converter.__test_recursive_result_dependencies(target, :missing_source).should eq(Set{target, "#{target}#pending-child"})
   end
 
   it "keeps the self dependency when the active body has no current witness" do
     converter, _ = recursive_exact_body_replay_converter
     target = converter.spec_recursive_replay_target("RecursiveBodyLookup#lookup", [Adamas::HIR::TypeRef::BOOL])
-    converter.__test_recursive_result_dependencies(target, current_body: false).should eq(Set{target, "#{target}#pending-child"})
+    converter.__test_recursive_result_dependencies(target, :missing_source).should eq(Set{target, "#{target}#pending-child"})
+  end
+
+  it "keeps only child debt for the same active struct-result body" do
+    converter, _ = recursive_exact_body_replay_converter
+    target = converter.spec_recursive_replay_target("RecursiveBodyNode#make_edge_box", [Adamas::HIR::TypeRef::BOOL])
+    converter.__test_recursive_result_dependencies(target).should eq(Set{"#{target}#pending-child"})
+  end
+
+  it "retains a struct-result dependency across a source or Function change" do
+    [:foreign_definition, :foreign_arena, :replaced_function].each do |change|
+      converter, _ = recursive_exact_body_replay_converter
+      target = converter.spec_recursive_replay_target("RecursiveBodyNode#make_edge_box", [Adamas::HIR::TypeRef::BOOL])
+      converter.__test_recursive_result_dependencies(target, change).should eq(Set{target, "#{target}#pending-child"})
+    end
+  end
+
+  it "keeps the target dependency of a distinct consumer" do
+    converter, consumer = recursive_exact_body_replay_converter
+    target = converter.spec_recursive_replay_target("RecursiveBodyNode#make_edge_box", [Adamas::HIR::TypeRef::BOOL])
+    converter.__test_recursive_result_dependencies(target, consumer: consumer).should eq(Set{target})
   end
 end
