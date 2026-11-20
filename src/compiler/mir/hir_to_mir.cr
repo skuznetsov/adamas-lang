@@ -3786,6 +3786,7 @@ module Adamas
 
           # Calculate total size (struct: just ivars, class: 4-byte i32 type_id header + ivars)
           total_size = info.size.to_u64
+          alignment = info.c_alignment > 0 ? info.c_alignment.to_u32 : pointer_word_align_u32
 
           # Create type in registry, or canonicalize an existing placeholder.
           # Union registration runs before class registration and may seed a
@@ -3797,7 +3798,7 @@ module Adamas
           if mir_type
             mir_type.kind = type_kind
             mir_type.name = class_name
-            mir_type.alignment = pointer_word_align_u32
+            mir_type.alignment = alignment
             if total_size > 0 && (mir_type.size == 0 || total_size > mir_type.size || !info.ivars.empty?)
               mir_type.size = total_size
             end
@@ -3807,7 +3808,7 @@ module Adamas
               type_kind,
               class_name,
               total_size,
-              pointer_word_align_u32
+              alignment
             )
           end
 

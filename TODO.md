@@ -28916,13 +28916,20 @@ changes. No stdlib edits.
 - Fresh S1 → S2 with installed stdlib 1.22.3 (205.40s) and bundled 1.18.2
   (203.69s) stops at the existing `CLI#run_check` pending result. Source
   seal `526a89f8a055e5ad20c252288fbf4e6fb430a0af5236ca1e89d5a3aa92a7e315`.
+- [x] Publish C struct field alignment with size and offsets. The same
+  geometry feeds nested C structs, the enclosing Crystal class and MIR
+  registration. A native regression matches Crystal 1.22.3 for byte-
+  and word-aligned C structs, adjacent values, and nested size.
+- Fresh S1 → S2 with installed 1.22.3 (205.8s) and bundled 1.18.2
+  (231.67s) stops at the existing `CLI#run_check` pending result. Source
+  seal `b42a678da9898061bdc06e48a098e7b23d70d6b279fc8f0ae74fd3fea0382b59`.
 - [ ] Reconcile field layout with Crystal for inline values and existing
   pointer carriers. With a UInt8 field on either side, stock Crystal
-  reports 8 bytes for a two-byte struct, a two-byte tuple or named tuple,
-  and a two-byte C struct. Adamas reports 24, 24, and 16 bytes respectively.
-  The current small-struct gate brings the first result to 16 bytes and
-  leaves the field alignment at a pointer word. A Proc field reports
-  24 versus 32 because its current field carrier is one pointer.
+  reports 8 bytes for a two-byte Crystal struct and a two-byte tuple or
+  named tuple. Adamas reports 24 for both. The current small-struct gate
+  gives 16 for the struct and leaves its alignment at a pointer word.
+  A Proc field reports 24 versus 32 because its field carrier is one
+  pointer. C union and packed C layouts have separate storage rules.
 - [ ] Share enum width between HIR field geometry and MIR/LLVM storage.
   With adjacent UInt8 fields, a UInt8-based enum reports 24 instead of 8,
   and an Int32-based enum reports 24 instead of 16. The emitted UInt8
