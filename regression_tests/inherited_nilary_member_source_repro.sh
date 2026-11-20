@@ -13,7 +13,7 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
   exit 2
 }
 unset ADAMAS_EAGER_HIR ADAMAS_EAGER_MONO
-for name in annotated_chain inferred_chain; do
+for name in annotated_chain inferred_chain depth_limited_value_wrapper; do
   printf 'A\n' >"$WORK_DIR/expected"
   FIXTURE="$FIXTURES/$name.cr"
   for mode in stock lazy eager; do
@@ -28,11 +28,23 @@ for name in annotated_chain inferred_chain; do
         --no-prelude --no-debug --no-ast-cache --no-llvm-cache -o "$binary")
       if [[ "$mode" == eager ]]; then
         command=(env ADAMAS_EAGER_HIR=1 ADAMAS_EAGER_MONO=1 "${command[@]}")
+      elif [[ "$name" == depth_limited_value_wrapper ]]; then
+        command=(env DEBUG_FORCE_LOWER_DEPTH=1 "${command[@]}")
       fi
     fi
     if ! "${command[@]}" >"$WORK_DIR/build.log" 2>&1; then
       cat "$WORK_DIR/build.log" >&2
       exit 1
+    fi
+    if [[ "$name" == depth_limited_value_wrapper && "$mode" == lazy ]]; then
+      # The old path inferred the right scalar here but emitted the call
+      # before the selected inherited body was available. Assert the retry.
+      if ! grep -Fxq '[FORCE_LOWER_RESUMED] consumer=Codes(Int32)#key_code$Int32 producer=Int32#code' \
+           "$WORK_DIR/build.log"; then
+        cat "$WORK_DIR/build.log" >&2
+        echo 'FAIL: the inherited nilary result did not resume its exact member caller' >&2
+        exit 1
+      fi
     fi
     if ! RUN_SAFE_PASSTHROUGH_STDIO=1 "$SAFE_RUNNER" "$binary" 5 512 \
          >"$WORK_DIR/actual" 2>"$WORK_DIR/run.log"; then

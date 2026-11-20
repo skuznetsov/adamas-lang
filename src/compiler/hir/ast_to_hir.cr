@@ -124546,10 +124546,13 @@ module Adamas::HIR
       selected_call_arena : Adamas::Compiler::Frontend::ArenaLike? = nil,
       selected_registry_name : String? = nil,
       *, allow_queued_result_demand : Bool = false,
+      selected_source_binding : ForceLowerExactSourceBinding? = nil,
     ) : Nil
       return unless source
-      binding = force_lower_exact_source_binding(target, source, selected_call_def, selected_call_arena, selected_registry_name)
-      return unless binding
+      binding = selected_source_binding ||
+                force_lower_exact_source_binding(target, source, selected_call_def, selected_call_arena, selected_registry_name)
+      return unless binding && binding.source_def.same?(source)
+      return if selected_source_binding && !force_lower_exact_source_matches?(target, binding)
       return if source_owned_bodyless_primitive?(binding.source_def, binding.source_arena)
       consumer = ctx.source_result_replay_consumer
       return unless (!@module.has_function_with_body?(target) &&
@@ -124596,11 +124599,16 @@ module Adamas::HIR
       selected_def : Adamas::Compiler::Frontend::DefNode?,
       *,
       include_annotated : Bool = false,
+      selected_source_binding : ForceLowerExactSourceBinding? = nil,
     ) : Bool
       return false unless selected_def
       return false unless (include_annotated || selected_def.return_type.nil?) && selected_def.body
-      return false unless @function_defs[name]?.try(&.same?(selected_def))
-      return false unless @function_def_arenas.has_key?(name)
+      if source = selected_source_binding
+        return false unless source.source_def.same?(selected_def) && force_lower_exact_source_matches?(name, source)
+      else
+        return false unless @function_defs[name]?.try(&.same?(selected_def))
+        return false unless @function_def_arenas.has_key?(name)
+      end
       return false if @module.has_function_with_body?(name)
 
       function_state(name).pending?
@@ -155980,12 +155988,31 @@ module Adamas::HIR
       # A registered or declared ABI does not publish body-owned source facts.
       # Nilary member syntax must demand the same exact result as value().
       if !member_result_ticket && !call_virtual && resolved_method_name && actual_name == primary_name &&
-         selected_source_result_pending?(actual_name, member_return_def, include_annotated: true)
-        if force_lower_function_for_return_type(actual_name, bypass_inline_yield: true, pending_call_target_context: "member_access_exact")
-          return_type = get_function_return_type(actual_name, 0, member_return_def)
+         selected_source_result_pending?(actual_name, member_return_def, include_annotated: true,
+           selected_source_binding: member_exact_source)
+        materialized = if source = member_exact_source
+                         # The selected inherited body can be absent from the
+                         # physical registry while still owning this invocation.
+                         callsite = CallsiteArgs.new([] of TypeRef, nil, nil)
+                         replay = ForceLowerReplayCallsite.new(
+                           source.source_def, source.source_arena, callsite,
+                           force_lower_replay_entry_type_params(actual_name, source, callsite).dup,
+                           @current_namespace_override, source.source_registry_name,
+                           exact_source_binding: source,
+                         )
+                         member_call_observation = {actual_name, replay}
+                         force_selected_source_value_result(actual_name, source, true, member_call_observation)
+                       else
+                         force_lower_function_for_return_type(actual_name, bypass_inline_yield: true,
+                           pending_call_target_context: "member_access_exact")
+                       end
+        if materialized
+          return_type = get_function_return_type(actual_name, 0, member_return_def,
+            selected_source_binding: member_exact_source)
         end
       end
-      if !member_result_ticket && (return_type == TypeRef::VOID || is_union_type?(return_type) ||
+      if !member_result_ticket && !(member_exact_source && member_call_observation) &&
+         (return_type == TypeRef::VOID || is_union_type?(return_type) ||
           unresolved_generic_return_type?(return_type) ||
           !abstract_numeric_return_constraint_for_function(actual_name).nil?) &&
          force_pending_call_targets_for_return_type(actual_name, primary_name, base_method_name, context: "member_access")
@@ -155998,7 +156025,11 @@ module Adamas::HIR
         end
       end
 
-      record_force_lower_result_dependency(ctx, actual_name, member_return_def, refused_before_member_force) unless member_result_ticket
+      queued_member_result = !!(member_exact_source && member_call_observation)
+      unless member_result_ticket
+        record_force_lower_result_dependency(ctx, actual_name, member_return_def, refused_before_member_force,
+          allow_queued_result_demand: queued_member_result, selected_source_binding: member_exact_source)
+      end
       # A selected include with an unresolved syntactic result still owns the
       # call. Its exact completed body can prove NoReturn before a tuple or an
       # enclosing return embeds the old Void hint as Unknown.
@@ -156010,7 +156041,8 @@ module Adamas::HIR
       suspend_depth_refused_source_result(
         ctx, actual_name, return_type, member_return_def, member_return_def,
         member_return_arena, refused_before_member_force,
-        member_exact_source.try(&.source_registry_name), member_exact_source, observed_call: call_virtual ? nil : member_call_observation,
+        member_exact_source.try(&.source_registry_name), member_exact_source,
+        observed_call: call_virtual ? nil : member_call_observation, allow_queued_result_demand: queued_member_result,
       ) unless member_result_ticket
 
       if return_type == TypeRef::VOID

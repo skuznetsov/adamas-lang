@@ -1,5 +1,17 @@
 ### Recursive source result replay
 
+- [x] Preserve the exact inherited nilary source binding when demanding a
+  result for a concrete member projection with no physical Def. Replay the
+  original zero-argument call and suspend its consumer until the selected
+  body settles. The inherited member regression covers a depth-refused
+  numeric wrapper, eager and lazy output parity with Crystal, and rejection
+  of incompatible C argument types.
+- [ ] Fresh S1-to-S2 at source seal
+  `658ef83b5bd44e505f56b24228279feeeb64f1bc4935e8d09f3dd0a6c7e46399`
+  resumes both `Hash(Int32, String)#key_hash` consumers after the exact
+  `Int32#hash` body on installed 1.22.3 (201s) and bundled 1.18.2
+  (207s). Both still report a pending source result in `CLI#run_check`.
+  Neither run produces S2.
 - [x] Follow the protected entry of a lowered `begin/rescue` or
   `begin/ensure` when proving an independent normal return. Match the
   `TryBegin` comparison with zero and preserve the barriers for `Raise`,
