@@ -1,5 +1,17 @@
 ### Recursive source result replay
 
+- [x] Preserve the kind of demand when an already queued request can resume
+  a new or nested source continuation. Both transitions previously asked for
+  a value even when the checked call only needed a body. The two new specs
+  fail on the parent and pass with the fix. Body-only work still cannot
+  satisfy a value request, and foreign source bindings remain ineligible.
+  All 59 focused HIR examples pass.
+- [ ] Fresh S1-to-S2 at source seal
+  `f354f14a04fcb08d1a2471ffa7045bed44aeda12de08e3442d5695230611a1ff`
+  stops at the pending `CLI#run_check` result with installed 1.22.3 (201s)
+  and bundled 1.18.2 (201s). Neither run produces S2. The focused worklist
+  behavior is verified. The collector's remaining retry cycle is open.
+
 - [x] Retain exact source argument evidence on direct instance index calls.
   `IndexNode` bypasses ordinary call lowering, so a checked `[]` with an
   annotated result previously lost the invocation needed to request its

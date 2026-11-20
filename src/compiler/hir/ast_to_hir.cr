@@ -116498,7 +116498,8 @@ module Adamas::HIR
       return false unless force_lower_retry_source_current?(next_request) &&
                           reconcile_recursive_producer_replays(previous.replay_callsite, replay)
       return false unless @force_lower_provisional_dependencies[consumer]?.try(&.includes?(producer)) &&
-                          queued_exact_force_lower_demand?(producer, pending.producer_source)
+                          queued_exact_force_lower_demand?(producer, pending.producer_source,
+                            requires_result: pending.producer_requires_result)
       edge = {consumer, producer}
       return false if @force_lower_result_suspensions.includes?(edge) ||
                       has_queued_force_lower_edge_continuation?(consumer, producer)
@@ -117558,7 +117559,8 @@ module Adamas::HIR
       # A producer may return an inverse edge while a newer, independent
       # continuation for the active consumer is already queued. The queued
       # generation owns its checked result and the final call obligations.
-      return false unless queued_exact_force_lower_demand?(child.producer, child.producer_source)
+      return false unless queued_exact_force_lower_demand?(child.producer, child.producer_source,
+                            requires_result: child.producer_requires_result)
       return false if has_queued_force_lower_edge_continuation?(child.consumer, child.producer) ||
                       has_equivalent_queued_force_lower_work?(request)
       enqueue_force_lower_retry_work(request)

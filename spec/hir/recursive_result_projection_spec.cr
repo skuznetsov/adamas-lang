@@ -293,10 +293,12 @@ class Adamas::HIR::AstToHir
     # The replay consumed the checked projection before finding another wait.
     @force_lower_provisional_dependencies[consumer] = Set{second}
     @force_lower_provisional_dependencies[second] = Set{first}
+    body_only_work = change.in?(:body_demand, :result_demand_with_body_work)
     second_work = ForceLowerRetryRequest.new(second, [first], false, __test_projection_replay(second),
-      __test_projection_source(second), true)
+      __test_projection_source(second), !body_only_work)
     enqueue_force_lower_retry_work(second_work)
-    pending = ExactResultPending.new(consumer, second, __test_projection_source(second))
+    pending = ExactResultPending.new(consumer, second, __test_projection_source(second),
+      producer_requires_result: change != :body_demand)
     capture = ForceLowerReplayCapture.new(consumer, nil)
     capture.binding = replay
     pending.consumer_capture = capture
@@ -318,6 +320,34 @@ class Adamas::HIR::AstToHir
     advance_suspended_consumer(previous, pending).should be_false
     @force_lower_retry_work.should eq(queued)
     expect_raises(ExactResultPending) { validate_recursive_struct_results }
+    true
+  ensure
+    @force_lower_retry_driver_active = false
+  end
+
+  def __test_retain_nested_body_demand(change : Symbol) : Bool
+    consumer = "RecFactory.consumer"
+    producer = "RecFactory.value"
+    leaf = "RecFactory.reference"
+    producer_replay = __test_projection_replay(producer)
+    leaf_source = __test_projection_source(leaf)
+    pending = ExactResultPending.new(consumer, producer, __test_projection_source(producer), producer_replay)
+    request = ForceLowerSuspendedRequest.new(pending, __test_projection_replay(consumer), false)
+    child = ExactResultPending.new(producer, leaf, leaf_source, producer_requires_result: change == :needs_result)
+    capture = ForceLowerReplayCapture.new(producer, nil)
+    capture.binding = producer_replay
+    child.consumer_capture = capture
+    @force_lower_provisional_dependencies[producer] = Set{leaf}
+    @force_lower_provisional_dependencies[leaf] = Set{consumer}
+    @force_lower_retry_driver_active = true
+    queued_source = change == :foreign_source ? __test_projection_source(producer) : leaf_source
+    enqueue_force_lower_retry_work(ForceLowerRetryRequest.new(leaf, [consumer], false,
+      __test_projection_replay(leaf), queued_source, false))
+
+    return false unless retain_nested_producer_retry(request, child, producer_replay, false)
+    has_equivalent_queued_force_lower_work?(request).should be_true
+    has_queued_force_lower_edge_continuation?(producer, leaf).should be_true
+    settled_force_lower_result?(leaf).should be_false
     true
   ensure
     @force_lower_retry_driver_active = false
@@ -1815,6 +1845,17 @@ describe "source result projection inside a recursive specialization" do
     recursive_projection_converter.__test_advance_projected_consumer(:current).should be_true
     recursive_projection_converter.__test_advance_projected_consumer(:unowned).should be_false
     recursive_projection_converter.__test_advance_projected_consumer(:invalidated).should be_false
+  end
+
+  it "retains a continuation that only needs an exact source body" do
+    recursive_projection_converter.__test_advance_projected_consumer(:body_demand).should be_true
+    recursive_projection_converter.__test_advance_projected_consumer(:result_demand_with_body_work).should be_false
+  end
+
+  it "retains a nested source-body demand behind its own queued work" do
+    recursive_projection_converter.__test_retain_nested_body_demand(:body_only).should be_true
+    recursive_projection_converter.__test_retain_nested_body_demand(:needs_result).should be_false
+    recursive_projection_converter.__test_retain_nested_body_demand(:foreign_source).should be_false
   end
 
   it "consumes a published result only after each relayed source demand is current and settled" do
