@@ -153317,10 +153317,16 @@ module Adamas::HIR
         class_name = normalize_method_owner_name(class_name)
         base_method_name = class_name.empty? ? "[]" : "#{class_name}#[]"
         primary_mangled_name = mangle_function_name(base_method_name, arg_types)
-        remember_callsite_arg_types(primary_mangled_name, arg_types)
-        if method_name != primary_mangled_name
-          remember_callsite_arg_types(method_name, arg_types)
+        argument_facts = call_resolution_source_argument_facts(ctx, index_ids, arg_types, has_index_splat)
+        # The instance index resolver has already selected from the ABI types.
+        # Preserve only source facts consistent with that resolved call.
+        if argument_facts && argument_facts.each_with_index.any? { |fact, index| !fact || fact.type_ref != arg_types[index] || fact.type_literal }
+          argument_facts = nil
         end
+        primary_callsite = remember_callsite_arg_types(primary_mangled_name, arg_types, source_argument_facts: argument_facts)
+        resolved_callsite = if method_name != primary_mangled_name
+                              remember_callsite_arg_types(method_name, arg_types, source_argument_facts: argument_facts)
+                            end
         callsite_label = nil
         if DebugHooks::ENABLED
           span = node.span
@@ -153334,6 +153340,10 @@ module Adamas::HIR
           end
         end
         call_target_name = prefer_primary_call_target(method_name, primary_mangled_name, arg_types)
+        index_callsite = case call_target_name
+                         when primary_mangled_name then primary_callsite
+                         when method_name          then resolved_callsite
+                         end
 
         # Fix misresolution: when the index is NOT a Range (per AST/type check) but the
         # untyped overload resolver picked the $Range overload, re-resolve with Int32.
@@ -153348,6 +153358,7 @@ module Adamas::HIR
              (has_function_base?(int32_base) && resolve_untyped_overload(int32_base, 1, false) == int32_mangled)
             call_target_name = int32_mangled
             arg_types = int32_args
+            index_callsite = nil
             remember_callsite_arg_types(int32_mangled, int32_args)
             lower_function_if_needed(int32_mangled)
           end
@@ -153386,22 +153397,27 @@ module Adamas::HIR
           end
         end
         source_def = selected_index_def || @function_defs[call_target_name]?
+        source_arena = @function_def_arenas[call_target_name]?
+        call_virtual = instance_call_virtual?(ctx, object_id, call_target_name)
+        observation = unless has_index_splat || call_virtual
+                        observed_force_lower_source_call(ctx, call_target_name, index_callsite, source_def, source_arena, nil)
+                      end
         record_force_lower_result_dependency(ctx, call_target_name, source_def, refused_before_force)
         suspend_depth_refused_source_result(
           ctx, call_target_name, return_type, source_def, source_def,
-          @function_def_arenas[call_target_name]?, refused_before_force,
+          source_arena, refused_before_force, observed_call: observation,
         )
         # Fallback: [] typically returns a value (element or subslice)
         if return_type == TypeRef::VOID
           return_type = TypeRef::POINTER
         end
-        call_virtual = instance_call_virtual?(ctx, object_id, call_target_name)
         if call_virtual
           ensure_index_union_virtual_targets_lowered(ctx, object_id, arg_types, "[]")
         end
         call = Call.with_receiver_virtual(ctx.next_id, return_type, object_id, call_target_name, index_ids, call_virtual)
         ctx.emit(call)
         ctx.register_type(call.id, return_type)
+        retain_force_lower_provisional_call(ctx, call, observation)
         call.id
       end
     end

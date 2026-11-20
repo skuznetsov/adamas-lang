@@ -1,5 +1,18 @@
 ### Recursive source result replay
 
+- [x] Retain exact source argument evidence on direct instance index calls.
+  `IndexNode` bypasses ordinary call lowering, so a checked `[]` with an
+  annotated result previously lost the invocation needed to request its
+  pending body. The regression matches Crystal 1.22.3 for both index
+  overloads in eager and lazy HIR and rejects an invalid reachable tail
+  and a violated return annotation. All 57 focused replay specs pass.
+- [ ] Fresh S1-to-S2 at source seal
+  `bd6a8743a441f592289e82126786eb69289d1488f516f42daddf7316fd1acca7`
+  reaches the pending result in `CLI#run_check` on installed 1.22.3 (199s)
+  and bundled 1.18.2 (206s) without emitting S2. The instrumented collector
+  reaches a body request for `AstArena#[]` and traverses more of the
+  class-body loop. `SymbolCollector#visit` still remains pending.
+
 - [x] When a checked recursive path cannot prove a normal exit because an
   annotated call still has no body, resume that exact source invocation
   through the body-only retry queue. Its declared return type alone cannot
