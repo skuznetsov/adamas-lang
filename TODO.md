@@ -28871,6 +28871,15 @@ changes. No stdlib edits.
   `2c3d2c0e12899b4a23a4c61573c8df114dcde3eaa25df00675480c0e4ec69d0e`
   reaches the same pending `CLI#run_check` result on installed 1.22.3
   (218.13s) and bundled 1.18.2 (215.80s), without emitting S2.
+- [x] Align nonempty scalar `StaticArray` fields using their element type.
+  The allocation size and real field offsets agree with Crystal for byte,
+  word, and Int64 arrays. The native regression reads every element and
+  adjacent fields after construction.
+- Fresh S1 → S2 with installed 1.22.3 (243.86s) and bundled 1.18.2
+  (254.99s) stops at the existing `CLI#run_check` pending result.
+  Source seal `0586c68b42389811b99f64574765c5f4d0062cee6ac75a18dd7f67386c96bd9f`.
+  The older C-struct array regression hits the same compile timeout on
+  the baseline and candidate. Its native assertion remains unverified.
 - [ ] Keep the statically selected virtual self owner on the dispatch arm.
   With `Probe#bytes = instance_sizeof(self)`, a concrete child adds eight
   bytes, while `child.as(Probe).bytes` must use the virtual base's layout.
@@ -28884,9 +28893,8 @@ changes. No stdlib edits.
   reports 8 bytes for a two-byte struct, a two-byte tuple or named tuple,
   and a two-byte C struct. Adamas reports 24, 24, and 16 bytes respectively.
   The current small-struct gate brings the first result to 16 bytes and
-  leaves the field alignment at a pointer word. The fixed-array witness
-  `UInt8[3]` reports 16 versus 12 with the same neighbors. A Proc field
-  reports 24 versus 32 because its current field carrier is one pointer.
+  leaves the field alignment at a pointer word. A Proc field reports
+  24 versus 32 because its current field carrier is one pointer.
 - [ ] Share enum width between HIR field geometry and MIR/LLVM storage.
   With adjacent UInt8 fields, a UInt8-based enum reports 24 instead of 8,
   and an Int32-based enum reports 24 instead of 16. The emitted UInt8

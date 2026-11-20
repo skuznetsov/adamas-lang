@@ -67520,12 +67520,8 @@ module Adamas::HIR
             tuple_size = hir_tuple_storage_size(desc.type_params)
             return pointer_word_bytes_i32 if tuple_size <= pointer_word_bytes_i32
             return hir_tuple_storage_alignment(desc.type_params)
-          end
-        end
-        if c_context
-          type_name = get_type_name_from_ref(type)
-          if type_name.starts_with?("StaticArray(")
-            if elem_align = static_array_element_alignment(type_name, c_context)
+          elsif desc.name.starts_with?("StaticArray(")
+            if elem_align = static_array_element_alignment(desc.name, c_context)
               return elem_align
             end
           end
@@ -67534,7 +67530,7 @@ module Adamas::HIR
       end
     end
 
-    # Compute alignment of a StaticArray's element type (used in C ABI context).
+    # A StaticArray with inline scalar elements has the element's alignment.
     # In `lib` blocks, StaticArray(Char, N) must follow C `char[]` alignment of 1,
     # not Crystal's Char alignment of 4. Without this, C structs with trailing
     # char arrays (e.g. dirent.d_name) would be padded incorrectly.
@@ -67546,6 +67542,12 @@ module Adamas::HIR
       return nil unless last_comma
       elem_type_name = inner[0, last_comma].strip
       elem_type_ref = type_ref_for_name(elem_type_name)
+      unless c_context
+        # Aggregate and empty values still follow the existing field carrier
+        # rules. Nonempty scalar arrays share the alignment of their payload.
+        return nil unless elem_type_ref.primitive? && elem_type_ref != TypeRef::NIL && elem_type_ref != TypeRef::VOID
+        return nil unless inner[(last_comma + 1)..].strip.to_i?.try(&.positive?)
+      end
       type_alignment(elem_type_ref, c_context)
     end
 
