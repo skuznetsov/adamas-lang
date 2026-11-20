@@ -8621,16 +8621,36 @@ module Adamas
           # with the nearest parent's implementation in a second pass.
           missing_classes = [] of {String, Adamas::MIR::Type}
           all_classes.each do |class_name|
-            func_name = "#{class_name}##{method_suffix}"
-            func = @mir_module.get_function(func_name)
-            # Verify arity: an untyped alias (e.g. Foo#hash) may match a different
-            # overload than intended (e.g. hash(hasher) instead of hash()).
-            # If param count doesn't match, reject the exact-name match and fall
-            # through to arity-aware resolve_virtual_method_for_class.
-            if func && func.params.size != arg_count + 1
-              func = nil
+            override_name = @hir_module.virtual_dispatch_target_overrides[
+              {base, class_name, method_suffix, arg_count},
+            ]?
+            if override_name
+              raise "conflicting exact HIR virtual target for #{base} -> #{class_name}##{method_suffix}" if override_name.empty?
+
+              func = @mir_module.get_function(override_name)
+              # HIR records this target only after selected-body replay has
+              # demanded it. A stale or malformed explicit target is a broken
+              # source-selection contract, not permission to drop this runtime
+              # arm or route it through a lossy name/arity fallback.
+              unless func && func.params.size == arg_count + 1 &&
+                     @hir_module.virtual_dispatch_target_functions.includes?(override_name)
+                raise "missing or invalid exact HIR virtual target #{override_name} for #{base} -> #{class_name}##{method_suffix} (arity #{arg_count})"
+              end
+            else
+              # No exact replay receipt exists for this family. Preserve the
+              # legacy name-family resolver for those older/synthesized paths;
+              # it does not override a source-selected class arm.
+              func_name = "#{class_name}##{method_suffix}"
+              func = @mir_module.get_function(func_name)
+              # Verify arity: an untyped alias (e.g. Foo#hash) may match a different
+              # overload than intended (e.g. hash(hasher) instead of hash()).
+              # If param count doesn't match, reject the exact-name match and fall
+              # through to arity-aware resolve_virtual_method_for_class.
+              if func && func.params.size != arg_count + 1
+                func = nil
+              end
+              func = func || resolve_virtual_method_for_class(class_name, method_suffix, arg_count)
             end
-            func = func || resolve_virtual_method_for_class(class_name, method_suffix, arg_count)
             if func
               if bare_generic_class_dispatch &&
                  !@hir_module.virtual_dispatch_target_functions.includes?(func.name)

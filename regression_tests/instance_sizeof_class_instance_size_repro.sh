@@ -49,6 +49,107 @@ end
 class Other < Wide
 end
 
+class Middle < Wide
+  @middle : Int64
+
+  def initialize(value : Int64, tag : UInt8, @middle : Int64)
+    super(value, tag)
+  end
+
+  def instance_bytes
+    instance_sizeof(self)
+  end
+
+  def instance_bytes_via_typeof
+    instance_sizeof(typeof(self))
+  end
+end
+
+class Leaf < Middle
+  @tail : Int64
+
+  def initialize(value : Int64, tag : UInt8, middle : Int64, @tail : Int64)
+    super(value, tag, middle)
+  end
+end
+
+abstract class SizeGrand
+  def initialize(@grand : Int64)
+  end
+
+  def inherited_size
+    instance_sizeof(self)
+  end
+
+  def inherited_size_via_typeof
+    instance_sizeof(typeof(self))
+  end
+
+  def inherited_size_via_alias
+    receiver = self
+    instance_sizeof(typeof(receiver))
+  end
+end
+
+class SizeMiddle < SizeGrand
+  @middle : Int64
+
+  def initialize(grand : Int64, @middle : Int64)
+    super(grand)
+  end
+end
+
+class SizeLeaf < SizeMiddle
+  @leaf : Int64
+
+  def initialize(grand : Int64, middle : Int64, @leaf : Int64)
+    super(grand, middle)
+  end
+end
+
+class Payload
+end
+
+abstract class LayoutBase
+  def initialize(@base : Int64)
+  end
+
+  def self_size(value : String)
+    instance_sizeof(self)
+  end
+
+  def self_size(value : Payload)
+    instance_sizeof(self)
+  end
+
+  def alias_size
+    receiver = self
+    instance_sizeof(typeof(receiver))
+  end
+end
+
+class LayoutMiddle < LayoutBase
+  @middle : Int64
+
+  def initialize(base : Int64, @middle : Int64)
+    super(base)
+  end
+
+  # Same arity and pointer ABI as LayoutBase#self_size(String), but overrides
+  # the distinct Payload overload below the static dispatch root.
+  def self_size(value : Payload)
+    instance_sizeof(self)
+  end
+end
+
+class LayoutLeaf < LayoutMiddle
+  @leaf : Int64
+
+  def initialize(base : Int64, middle : Int64, @leaf : Int64)
+    super(base, middle)
+  end
+end
+
 class OrdinaryClassMethod < Wide
   def class
     self
@@ -144,6 +245,53 @@ LibC.exit(30) unless sizeof(UInt8[instance_sizeof(Wide)]) == 24
 size = child.instance_bytes
 LibC.exit(31) unless size == 32
 LibC.exit(34) unless child.instance_bytes_via_typeof == 32
+
+# A virtual call through Wide uses the selected body's static self type even
+# when a more derived runtime class has already forced a Child specialization.
+wide = child.as(Wide)
+LibC.exit(41) unless wide.instance_bytes == 24
+LibC.exit(42) unless wide.instance_bytes_via_typeof == 24
+
+# A method overridden below the static receiver keeps the override owner's
+# self type while a more-derived runtime class inherits that override.
+overridden = Leaf.new(5_i64, 1_u8, 9_i64, 17_i64).as(Wide)
+LibC.exit(43) unless overridden.instance_bytes == 32
+LibC.exit(44) unless overridden.instance_bytes_via_typeof == 32
+LibC.exit(45) unless child.instance_bytes == 32
+
+# The receiver alias carries self through a local and typeof. Virtual dispatch
+# through LayoutBase must keep the selected body's static self type for an
+# inherited overload and use the override owner's self type for the same-arity,
+# same-ABI overload override.
+layout = LayoutLeaf.new(1_i64, 2_i64, 3_i64).as(LayoutBase)
+LibC.exit(46) unless layout.alias_size == 16
+LibC.exit(47) unless layout.self_size("base overload") == 16
+LibC.exit(48) unless layout.self_size(Payload.new) == 24
+
+# The selected method is declared above the static virtual root. Crystal types
+# its self as SizeMiddle+, while direct concrete calls keep SizeLeaf.
+size_leaf = SizeLeaf.new(1_i64, 2_i64, 3_i64)
+LibC.exit(49) unless size_leaf.inherited_size == instance_sizeof(SizeLeaf)
+LibC.exit(50) unless size_leaf.inherited_size_via_typeof == instance_sizeof(SizeLeaf)
+middle_root = size_leaf.as(SizeMiddle)
+LibC.exit(51) unless middle_root.inherited_size == instance_sizeof(SizeMiddle)
+LibC.exit(52) unless middle_root.inherited_size_via_typeof == instance_sizeof(SizeMiddle)
+LibC.exit(53) unless middle_root.inherited_size_via_alias == instance_sizeof(SizeMiddle)
+LibC.exit(54) unless size_leaf.inherited_size == instance_sizeof(SizeLeaf)
+
+def check_sibling_join(first : Bool)
+  joined = if first
+             Child.new(17_i64, 3_u8)
+           else
+             Other.new(9_i64, 0_u8)
+           end
+  LibC.exit(55) unless joined.instance_bytes == instance_sizeof(Wide)
+  LibC.exit(56) unless joined.instance_bytes_via_typeof == instance_sizeof(Wide)
+end
+
+check_sibling_join(true)
+check_sibling_join(false)
+
 memory = LibC.malloc(size.to_u64!)
 LibC.memcpy(memory, child.as(Void*), size.to_u64!)
 copied = memory.as(Child)

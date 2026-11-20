@@ -12958,6 +12958,103 @@ module Adamas::HIR
       virtual_replay_specialized_name(selected_name, call_types, has_block, source_arguments, named_block_call)
     end
 
+    # Crystal specializes an inherited virtual body for the selected static
+    # receiver root (or for an override owner below that root). The ordinary
+    # concrete replay policy below intentionally re-owns some inherited bodies
+    # as the runtime child, which is wrong for `instance_sizeof(self)` and
+    # `instance_sizeof(typeof(self))` in a virtual call.
+    private def virtual_layout_query_target_name(
+      static_root : String,
+      selected_name : String,
+      selected_def : Adamas::Compiler::Frontend::DefNode,
+      call_types : Array(TypeRef),
+      has_block : Bool,
+      source_arguments : Array(SourceCallArgument?)?,
+    ) : String?
+      body = selected_def.body || return nil
+      source_arena = @function_def_arenas[selected_name]? || return nil
+      return nil unless body.any? { |expr_id| has_instance_layout_query?(expr_id, source_arena) }
+      unless @function_defs[selected_name]?.try(&.same?(selected_def))
+        raise LoweringError.new("virtual instance-size selection lost its exact source Def/Arena: #{selected_name}", selected_def)
+      end
+
+      parts = parse_method_name(selected_name)
+      method_name = parts.method ||
+                    raise LoweringError.new("virtual instance-size selection has no method name: #{selected_name}", selected_def)
+      unless parts.separator == '#'
+        raise LoweringError.new("virtual instance-size selection is not an instance method: #{selected_name}", selected_def)
+      end
+
+      selected_owner = parts.owner
+      root_owner = normalize_method_owner_name(static_root)
+      if root_owner.empty? || selected_owner.empty?
+        raise LoweringError.new("virtual instance-size selection has no receiver owner: #{selected_name}", selected_def)
+      end
+
+      receiver_owner = if class_inherits_from?(selected_owner, root_owner) ||
+                          class_inherits_from?(strip_generic_args(selected_owner), strip_generic_args(root_owner))
+                         selected_owner
+                       elsif class_inherits_from?(root_owner, selected_owner) ||
+                             class_inherits_from?(strip_generic_args(root_owner), strip_generic_args(selected_owner)) ||
+                             module_like_type_name?(selected_owner)
+                         root_owner
+                       else
+                         raise LoweringError.new(
+                           "virtual instance-size source owner #{selected_owner} is unrelated to static root #{root_owner}",
+                           selected_def,
+                         )
+                       end
+
+      virtual_target_mangled_name(
+        "#{receiver_owner}##{method_name}",
+        call_types,
+        has_block,
+        source_arguments,
+      )
+    end
+
+    # Reuse the exact Def/Arena selected for the runtime replay, while emitting
+    # it under the receiver owner Crystal selected for virtual self. Retain the
+    # source receipt across queued lowering so a nested replay cannot reselect
+    # a same-arity sibling or fall back to the declaration owner's self.
+    private def lower_virtual_layout_query_target(
+      target_name : String,
+      selected_name : String,
+      selected_def : Adamas::Compiler::Frontend::DefNode,
+      replay_source : String?,
+      exact_demand : Bool,
+    ) : Nil
+      source_arena = @function_def_arenas[selected_name]? ||
+                     raise LoweringError.new("virtual instance-size target lost its selected source Arena: #{selected_name}", selected_def)
+      unless @function_defs[selected_name]?.try(&.same?(selected_def))
+        raise LoweringError.new("virtual instance-size target selected a stale source Def: #{selected_name}", selected_def)
+      end
+
+      binding = ForceLowerExactSourceBinding.new(selected_def, source_arena, selected_name)
+      unless force_lower_exact_source_matches?(target_name, binding)
+        raise LoweringError.new("virtual instance-size target conflicts with an existing source owner: #{target_name}", selected_def)
+      end
+      if prior = @force_lower_replay_source_bindings[target_name]?
+        # Direct and virtual replay can reach the same body through distinct
+        # registry aliases. Keep the existing exact receipt when it still
+        # points to this AST and arena, with the same semantic self owner.
+        prior_self_owner = prior.inherited_nilary_member_alias ?
+                           receiver_self_owner_for_inherited_source(target_name, prior) : method_owner(target_name)
+        unless prior.source_def.same?(selected_def) && prior.source_arena.same?(source_arena) &&
+               prior_self_owner == method_owner(target_name) &&
+               force_lower_exact_source_matches?(target_name, prior)
+          raise LoweringError.new(
+            "virtual instance-size target has conflicting selected source receipts: #{target_name} (#{prior.source_registry_name} vs #{selected_name})",
+            selected_def,
+          )
+        end
+      else
+        @force_lower_replay_source_bindings[target_name] = binding
+      end
+
+      lower_required_virtual_target_function(target_name, exact_demand: exact_demand, replay_source: replay_source)
+    end
+
     private def broad_virtual_replay_declaring_owner(
       owner_name : String,
       replay_parent : String,
@@ -13153,6 +13250,16 @@ module Adamas::HIR
       if resolved
         resolved_name = resolved[0]
         resolved_owner = method_owner(strip_type_suffix(resolved_name))
+        layout_query_target = if !exact_owner_required && (parent = replay_parent)
+                                virtual_layout_query_target_name(
+                                  parent,
+                                  resolved_name,
+                                  resolved[1],
+                                  call_types,
+                                  has_block_call,
+                                  source_argument_facts,
+                                )
+                              end
         preserve_requested_owner =
           exact_owner_required || virtual_target_preserves_requested_owner?(candidate, base_name, resolved_name, resolved[1])
         reuse_check_started_at = Time.instant if @debug_virtual_target_replay_stats
@@ -13169,7 +13276,17 @@ module Adamas::HIR
           @vtr_stats_reuse_check_calls &+= 1
           @vtr_stats_reuse_check_time_ns &+= (Time.instant - reuse_check_started_at.not_nil!).total_nanoseconds.to_i64
         end
-        if preserve_requested_owner
+        if layout_query_target
+          remember_callsite_arg_types(layout_query_target, call_types, call_literals, has_block: has_block_call,
+            source_argument_facts: source_argument_facts)
+          lower_virtual_layout_query_target(
+            layout_query_target,
+            resolved_name,
+            resolved[1],
+            replay_trace_source,
+            exact_owner_required,
+          )
+        elsif preserve_requested_owner
           # The resolved Def is semantic authority for materializing the
           # requested concrete value/generic owner; its ancestor-owned symbol
           # is not an additional runtime target. Lowering both creates a
@@ -13208,6 +13325,41 @@ module Adamas::HIR
           remember_callsite_arg_types(selected_target, call_types, call_literals, has_block: has_block_call,
             source_argument_facts: source_argument_facts)
           lower_required_virtual_target_function(selected_target, replay_source: replay_trace_source)
+        end
+        if layout_query_target
+          if parent = replay_parent
+            unless bare_reference_generic_template?(parent)
+              # The MIR dispatch key comes from the original static-root call's
+              # exact method suffix. The owner re-specialization may change only
+              # the part before '#'; verify the suffix built from these same
+              # callsite types and source-kind facts before publishing a receipt.
+              static_call_name = virtual_target_mangled_name(
+                "#{parent}##{method_name}",
+                call_types,
+                has_block_call,
+                source_argument_facts,
+              )
+              # MIR uses everything after '#', including the method name for
+              # untyped/zero-argument calls and the full overload suffix otherwise.
+              static_separator = static_call_name.index('#').not_nil!
+              selected_separator = layout_query_target.index('#').not_nil!
+              dispatch_suffix = static_call_name.byte_slice(static_separator + 1)
+              selected_suffix = layout_query_target.byte_slice(selected_separator + 1)
+              unless selected_suffix == dispatch_suffix
+                raise LoweringError.new(
+                  "virtual instance-size target changes the static call suffix: #{static_call_name} -> #{layout_query_target}",
+                  resolved[1],
+                )
+              end
+              @module.register_virtual_dispatch_target_override(
+                parent,
+                owner,
+                dispatch_suffix,
+                call_types.size,
+                layout_query_target,
+              )
+            end
+          end
         end
       else
         # A broad-root call remains inherited when the concrete child only has
@@ -106428,9 +106580,31 @@ module Adamas::HIR
       return unique_types.first? if unique_types.size <= 1
       return nil if variant_names.empty?
 
+      if root = shared_virtual_reference_root(variant_names)
+        return type_ref_for_name(root_anchored_canonical_type_name(root))
+      end
       merged_names = merge_union_variant_names(variant_names)
       return nil if merged_names.empty?
       create_union_type(merged_names.join(" | "))
+    end
+
+    # Crystal joins sibling reference classes at their shared virtual
+    # ancestor. Preserve that source receiver identity at value merges so
+    # virtual self does not depend on which incoming reference was used.
+    private def shared_virtual_reference_root(names : Array(String)) : String?
+      root = nil
+      names.each do |name|
+        owner = name.lchop("::")
+        info = @class_info[owner]? || return nil
+        return nil if info.is_struct || @lib_structs.includes?(info.name)
+        if prior = root
+          root = find_common_ancestor_class(prior, owner)
+          return nil unless root && crystal_virtual_root_name?(root)
+        else
+          root = owner
+        end
+      end
+      root
     end
 
     # When every variant in `variant_names` is a Tuple(...) of the same arity,

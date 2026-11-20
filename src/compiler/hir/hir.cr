@@ -2588,6 +2588,10 @@ module Adamas::HIR
     getter generic_instances : Hash(String, Array(String))
     getter module_includers : Hash(String, Array(String))
     getter virtual_dispatch_target_functions : Set(String)
+    # Selected function per static virtual root, runtime class and exact typed
+    # method suffix. The suffix retains source-restriction/source-kind identity;
+    # arity alone is not an overload identity.
+    getter virtual_dispatch_target_overrides : Hash(Tuple(String, String, String, Int32), String)
     getter materialization_keepalive_functions : Set(String)
     getter materialization_transaction_ids_by_call_symbol : Hash(String, String)
     getter materialization_transaction_contracts_by_id : Hash(String, MaterializationTransactionContract)
@@ -2629,6 +2633,7 @@ module Adamas::HIR
       @generic_instances = {} of String => Array(String)
       @module_includers = {} of String => Array(String)
       @virtual_dispatch_target_functions = Set(String).new
+      @virtual_dispatch_target_overrides = {} of Tuple(String, String, String, Int32) => String
       @materialization_keepalive_functions = Set(String).new
       @materialization_transaction_ids_by_call_symbol = {} of String => String
       @materialization_transaction_contracts_by_id = {} of String => MaterializationTransactionContract
@@ -2666,6 +2671,7 @@ module Adamas::HIR
       @class_parents = {} of String => String?
       @generic_instances = {} of String => Array(String)
       @module_includers = {} of String => Array(String)
+      @virtual_dispatch_target_overrides = {} of Tuple(String, String, String, Int32) => String
       @materialization_keepalive_functions = Set(String).new
       @materialization_transaction_ids_by_call_symbol = {} of String => String
       @materialization_transaction_contracts_by_id = {} of String => MaterializationTransactionContract
@@ -2754,6 +2760,28 @@ module Adamas::HIR
 
     def mark_virtual_dispatch_target_function(name : String) : Nil
       @virtual_dispatch_target_functions << name
+    end
+
+    def register_virtual_dispatch_target_override(
+      static_receiver : String,
+      runtime_class : String,
+      exact_method_suffix : String,
+      arg_count : Int32,
+      function_name : String,
+    ) : Nil
+      if static_receiver.empty? || runtime_class.empty? || exact_method_suffix.empty? || function_name.empty?
+        raise "incomplete exact HIR virtual target contract"
+      end
+
+      key = {static_receiver, runtime_class, exact_method_suffix, arg_count}
+      if existing = @virtual_dispatch_target_overrides[key]?
+        # An exact signature on one static/runtime receiver pair must have one
+        # selected self owner. Preserve a poison entry so MIR fails closed if
+        # inconsistent replay facts reach the same key.
+        @virtual_dispatch_target_overrides[key] = "" if existing != function_name
+      else
+        @virtual_dispatch_target_overrides[key] = function_name
+      end
     end
 
     def mark_materialization_keepalive_function(name : String) : Nil

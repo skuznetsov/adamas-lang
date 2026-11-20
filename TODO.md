@@ -28904,11 +28904,23 @@ changes. No stdlib edits.
 - Fresh S1 → S2 with installed stdlib 1.22.3 (204.65s) and bundled 1.18.2
   (202.36s) stops at the existing `CLI#run_check` pending result. Source
   seal `f192d2b681fda4534c43a1495e6b74dcd8ea506bcb0543b9d383528a3e49dfbe`.
-- [ ] Keep the statically selected virtual self owner on the dispatch arm.
-  With `Probe#bytes = instance_sizeof(self)`, a concrete child adds eight
-  bytes, while `child.as(Probe).bytes` must use the virtual base's layout.
-  The same distinction applies to a join of sibling classes. A descendant
-  inheriting an override must use the override's virtual owner.
+- [x] Preserve the static virtual self owner for a selected method body
+  containing an instance-size query. Carry the source Def, arena and
+  overload identity into the dispatch arm. A sibling-class value join
+  uses its shared virtual ancestor. The Crystal differential checks a
+  concrete inherited method, calls through an ancestor, a sibling join
+  in lazy and eager HIR, and an inherited override beside an overload
+  with the same argument ABI.
+- Fresh S1 → S2 at source seal
+  `b0c8fce55c26bd6e71731a94dc56f67ce8779843537f1f5005c61c8561079cc2`
+  reaches the existing pending `CLI#run_check` result on installed 1.22.3
+  (207.09s) and bundled 1.18.2 (205.92s). The hierarchy and bare-call
+  dispatch regressions pass. The source-fact transport suite reports the
+  same typed `dispatch` result error on this candidate and d2a2a71f.
+- [ ] Verify virtual self through macro-expanded queries and nested calls.
+  The current exact target contract covers source bodies containing the
+  query directly. Mixed reference and value joins need separate comparison
+  against Crystal's type merge.
 - [x] Give reference-class `Nil` instance fields zero bytes in the shared
   layout. Typed Nil pointer access preserves evaluation without loading or
   storing memory. The native regression matches Crystal on object size,
