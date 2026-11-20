@@ -54611,6 +54611,107 @@ module Adamas::HIR
       object.id
     end
 
+    BUILTIN_ALLOCATE_SUFFIX = ".allocate"
+
+    # Crystal gives every instantiable class and struct metaclass its own
+    # primitive `allocate` (types.cr initialize_metaclass): zeroed storage,
+    # inline instance-variable initializers, the type id stamped on reference
+    # types, and no `initialize` call. Reference#dup, Object#clone (def_clone)
+    # and the JSON/YAML/URI::Params serializable constructors are built on it.
+    # A source zero-argument `def self.allocate` on the same owner replaces the
+    # primitive (WeakRef); one on an ancestor does not, because each metaclass
+    # owns its own primitive def. Returns the canonical owner, or nil when the
+    # owner has no builtin allocate (main_visitor.cr visit_allocate rejects
+    # uninstantiated generics, unions, pointers and abstract types).
+    private def builtin_allocate_owner(owner_name : String) : String?
+      owner = owner_name.starts_with?("::") ? strip_absolute_name_prefix(owner_name) : owner_name
+      return nil if owner.empty?
+      base = strip_generic_args(owner)
+      case base
+      when "Object", "Reference", "Value", "Struct", "Nil", "Void", "NoReturn", "Symbol",
+           "Bool", "Pointer", "Tuple", "NamedTuple", "Proc", "StaticArray", "Union",
+           "Enum", "Number", "Int", "Float", "Class"
+        return nil
+      end
+      return nil if numeric_primitive_class_name?(base)
+      return nil if base == owner && @generic_templates.has_key?(owner)
+      class_info = @class_info[owner]?
+      if class_info.nil? && owner != base
+        canonical = get_type_name_from_ref(type_ref_for_name(owner))
+        return nil if canonical == "Void"
+        owner = canonical
+        class_info = @class_info[owner]?
+      end
+      return nil unless class_info
+      return nil if resolve_enum_name(owner)
+      return nil if registered_abstract_class_name?(owner)
+      return nil if @lib_structs.includes?(owner)
+      return nil if source_class_allocate_declared?(owner)
+      return nil if base != owner && source_class_allocate_declared?(base)
+      owner
+    end
+
+    private def source_class_allocate_declared?(owner : String) : Bool
+      function_def_overloads("#{owner}#{BUILTIN_ALLOCATE_SUFFIX}").any? do |def_name|
+        parts = parse_method_name_compact(def_name)
+        next false unless parts.separator == '.' && parts.method == "allocate"
+        next false unless strip_generic_args(parts.owner) == strip_generic_args(owner)
+        def_node = @function_defs[def_name]?
+        params = def_node.try(&.params)
+        params.nil? || params.all?(&.is_block)
+      end
+    end
+
+    # The owner of an exact builtin allocate target name (`Owner.allocate`),
+    # or nil. A different owner spelling names a different function.
+    private def builtin_allocate_target_owner(name : String) : String?
+      return nil unless name.ends_with?(BUILTIN_ALLOCATE_SUFFIX)
+      requested = name[0, name.size - BUILTIN_ALLOCATE_SUFFIX.size]
+      owner = builtin_allocate_owner(requested) || return nil
+      owner == requested ? owner : nil
+    end
+
+    # Materializes `Owner.allocate` as a generated function. Its body depends
+    # on the owner layout, so it is registered with the generated allocator
+    # layout proofs: a layout change removes it and the missing-target pass
+    # regenerates it through lower_function_if_needed.
+    private def ensure_builtin_allocate_function(owner : String) : String
+      func_name = "#{owner}#{BUILTIN_ALLOCATE_SUFFIX}"
+      return func_name if @module.has_function_with_body?(func_name)
+      return func_name if function_state(func_name).in_progress?
+      class_info = @class_info[owner]? || raise LoweringError.new("builtin allocate lost its owner: #{owner}")
+      type_ref = class_info.type_ref
+      set_function_state(func_name, FunctionLoweringState::InProgress)
+      func = @module.create_function(func_name, type_ref)
+      saved_enum_value_types = @enum_value_types
+      begin
+        @enum_value_types = nil
+        ctx = LoweringContext.new(func, @module, @arena)
+        alloc = Allocate.new(ctx.next_id, type_ref, [] of ValueId, class_info.is_struct)
+        ctx.emit(alloc)
+        ctx.register_type(alloc.id, type_ref)
+        emit_ivar_default_initializers(ctx, owner, class_info, alloc.id)
+        func.return_type = type_ref
+        ctx.terminate(Return.new(alloc.id))
+        register_function_type(func_name, type_ref, allow_explicit_replacement: true)
+        @generated_allocator_layout_bodies[func_name] = {func, func.body_revision, owner}
+        set_function_state(func_name, FunctionLoweringState::Completed)
+      ensure
+        @enum_value_types = saved_enum_value_types
+      end
+      func_name
+    end
+
+    private def lower_builtin_allocate_call(ctx : LoweringContext, owner_name : String) : ValueId?
+      owner = builtin_allocate_owner(owner_name) || return nil
+      func_name = ensure_builtin_allocate_function(owner)
+      type_ref = @class_info[owner].type_ref
+      call = Call.without_receiver(ctx.next_id, type_ref, func_name, [] of ValueId)
+      ctx.emit(call)
+      ctx.register_type(call.id, type_ref)
+      call.id
+    end
+
     # The class a `pre_initialize` call constructs: the type-literal receiver,
     # else the owner the call was specialized for, else the lexical class of
     # the inherited class method (`Mx.unsafe_construct` calls it bare).
@@ -71545,6 +71646,9 @@ module Adamas::HIR
       body_infer_namespace = receiver_self_owner ? source_declaration_owner : nil
       if allocator = materialized_generated_allocator(name)
         return allocator.return_type
+      end
+      if allocate_owner = builtin_allocate_target_owner(name)
+        return @class_info[allocate_owner].type_ref
       end
       base_name = strip_type_suffix(name)
       if backend_return = backend_synthesized_method_return_contract(name)
@@ -99660,6 +99764,13 @@ module Adamas::HIR
         end
 
         if identifier_in_class_method
+          # Bare `allocate` in a class method (`instance = allocate` in the
+          # serializable constructors) is the owner's own primitive.
+          if name == "allocate"
+            if allocate_id = lower_builtin_allocate_call(ctx, current_class)
+              return allocate_id
+            end
+          end
           # Module/class method call without parens (e.g., class_getter inside module)
           module_method_base = resolve_class_method_with_inheritance(current_class, name)
           if module_method_base.nil?
@@ -116132,6 +116243,10 @@ module Adamas::HIR
       record_lowering_trace_request(name, trace_site_line)
       return if synthetic_numeric_conversion_lower_target?(name)
       return if backend_owned_runtime_intrinsic_call?(name)
+      if allocate_owner = builtin_allocate_target_owner(name)
+        ensure_builtin_allocate_function(allocate_owner)
+        return
+      end
       if pending_target_gate_enabled?
         stop_after_pending_target_phase(
           "lower_func_enter",
@@ -152822,6 +152937,12 @@ module Adamas::HIR
       if extern_func = @module.get_extern_function(class_name_str, member_name)
         validate_source_extern_arity(extern_func, 0)
         return emit_extern_call(ctx, extern_func, [] of ValueId)
+      end
+      # The owner's own primitive allocate precedes inherited class methods.
+      if member_name == "allocate"
+        if allocate_id = lower_builtin_allocate_call(ctx, lookup_class_name)
+          return allocate_id
+        end
       end
 
       full_method_name = if member_name == "new"
