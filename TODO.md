@@ -28845,3 +28845,31 @@ changes. No stdlib edits.
   stdlib 1.18.2 (212.60s) both reach the pending `CLI#run_check` result for
   the two `IO::FileDescriptor` arguments. Neither emits S2. Source seal
   `2d1c192ac5452d77275d1fc770b41f7b1d7a89a947c7a85f08915d0560195f94`.
+
+## Class instance size queries (2026-11-20)
+
+- [x] Preserve `instance_sizeof` through parsing, AST caching, and macro
+  expansion. Admit class instance types using source type and value facts.
+  Read the allocation layout after completing a cold generic instance.
+- [x] Account for the object header alignment, literal String's trailing
+  byte, and the concrete receiver of an inherited direct method. Keep
+  `ReferenceStorage(T)` on the same allocation-size calculation.
+- The differential regression matches Crystal 1.22.3 for exact sizes,
+  unevaluated `typeof`, a raw copy of an inherited object, and 27 rejected
+  programs. The AST cache roundtrip, ordinary `sizeof`, and reference
+  storage regressions pass.
+- Fresh S1 → S2 with installed stdlib 1.22.3 (209.52s) and bundled stdlib
+  1.18.2 (210.16s) reaches the same pending `CLI#run_check` result as dev
+  at `628e112b`. Neither run emits S2. Source seal
+  `4831d215200990b738e32073b11ff7301a38cef4ca830dfec2fe205eb1c5f51b`.
+- [ ] Keep the statically selected virtual self owner on the dispatch arm.
+  With `Probe#bytes = instance_sizeof(self)`, a concrete child adds eight
+  bytes, while `child.as(Probe).bytes` must use the virtual base's layout.
+  The same distinction applies to a join of sibling classes. A descendant
+  inheriting an override must use the override's virtual owner.
+- [ ] Reconcile field layouts with Crystal. A boxed one-byte struct field
+  yields 16 bytes (Crystal 8), and a `Nil` field reserves eight bytes in HIR
+  despite MIR omitting its load and store. The no-prelude nested nullable
+  struct reducer also shows HIR reserving 16 bytes for `String?` while MIR
+  stores it as a header-backed pointer. These need layout producer and
+  consumer agreement before their sizes can match.

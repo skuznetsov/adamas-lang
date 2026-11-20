@@ -979,6 +979,9 @@ module Adamas
         private def evaluate_to_macro_value(expr_id : ExprId, context : Context) : MacroValue
           node = node_for_expr?(expr_id)
           return macro_nil_value unless node
+          if node.is_a?(Frontend::SizeofNode) && node.instance
+            raise MacroEvaluationError.new("can't execute InstanceSizeOf in a macro")
+          end
 
           # Unwrap MacroExpressionNode
           if node.is_a?(Frontend::MacroExpressionNode)
@@ -4672,6 +4675,9 @@ module Adamas
         # In macro context, we can return known sizes for primitive types,
         # or emit a placeholder for complex types.
         private def evaluate_sizeof_expression(node : Frontend::SizeofNode, context : Context) : String
+          if node.instance
+            raise MacroEvaluationError.new("can't execute InstanceSizeOf in a macro")
+          end
           return "0" if node.args.empty?
 
           # Get the type argument

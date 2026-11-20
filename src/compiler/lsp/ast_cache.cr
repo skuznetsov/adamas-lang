@@ -121,7 +121,7 @@ module Adamas
         MAGIC   = "CV2A"
         # Bump this version whenever the parser, AST format, or cache header changes
         # to invalidate all cached ASTs
-        VERSION = 13_u32
+        VERSION = 14_u32
 
         getter arena : Frontend::AstArena
         getter roots : Array(Frontend::ExprId)
@@ -1076,6 +1076,7 @@ module Adamas
             io.write_byte(AstNodeTag::SizeofNode.value)
             write_span(io, sizeof_node.span)
             write_expr_id_array(io, sizeof_node.args)
+            io.write_byte(sizeof_node.instance ? 1_u8 : 0_u8)
 
           when Frontend::NodeKind::Pointerof
             ptrof_node = node.as(Frontend::PointerofNode)
@@ -1962,7 +1963,8 @@ module Adamas
           when .sizeof_node?
             span = read_span(io)
             args = read_expr_id_array(io)
-            Frontend::SizeofNode.new(span, args)
+            instance = io.read_byte.not_nil! == 1_u8
+            Frontend::SizeofNode.new(span, args, instance)
 
           when .pointerof_node?
             span = read_span(io)

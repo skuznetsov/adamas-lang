@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Compare type admission and exact class sizes with the installed Crystal.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+compiler="${ADAMAS_BIN:-${1:?usage: $0 ADAMAS_BIN}}"
+crystal="${CRYSTAL_BIN:-$(command -v crystal)}"
+safe="$root/scripts/run_safe.sh"
+work="$(mktemp -d "${TMPDIR:-/tmp}/instance-sizeof.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/types.cr" <<'CR'
+lib LibC
+  fun exit(status : Int32) : NoReturn
+  fun malloc(size : UInt64) : Void*
+  fun memcpy(destination : Void*, source : Void*, size : UInt64) : Void*
+  fun free(pointer : Void*) : Void
+end
+
+class Empty
+end
+
+class Tiny
+  def initialize(@tag : UInt8)
+  end
+end
+
+abstract class Wide
+  def initialize(@value : Int64, @tag : UInt8)
+  end
+
+  def instance_bytes
+    instance_sizeof(self)
+  end
+
+  def instance_bytes_via_typeof
+    instance_sizeof(typeof(self))
+  end
+end
+
+class Child < Wide
+  @tail : Int64 = 42_i64
+
+  def tail
+    @tail
+  end
+end
+
+class Other < Wide
+end
+
+class OrdinaryClassMethod < Wide
+  def class
+    self
+  end
+end
+
+class Box(T)
+  def initialize(@value : T)
+  end
+end
+
+class Tag(T)
+end
+
+struct Pair
+  def initialize(@a : Int64, @b : Int64)
+  end
+end
+
+class WithValueField
+  def initialize(@value : Pair)
+  end
+end
+
+module Mark
+end
+
+alias ColdBox = Box(Int64)
+alias WideAlias = Wide
+alias WideClass = Wide.class
+alias Word = Int32
+
+macro bytes(type)
+  instance_sizeof({{ type }})
+end
+CR
+
+cp "$work/types.cr" "$work/positive.cr"
+cat >> "$work/positive.cr" <<'CR'
+LibC.exit(11) unless instance_sizeof(Empty) == 4
+LibC.exit(12) unless instance_sizeof(Tiny) == 8
+LibC.exit(13) unless instance_sizeof(Wide) == 24
+LibC.exit(14) unless instance_sizeof(Child) == 32
+LibC.exit(15) unless instance_sizeof(ColdBox) == 16
+LibC.exit(16) unless instance_sizeof(Box(UInt8)) == 8
+LibC.exit(17) unless instance_sizeof(WithValueField) == 24
+LibC.exit(18) unless instance_sizeof(String) == 16
+LibC.exit(19) unless sizeof(Wide) == 8
+LibC.exit(20) unless instance_sizeof((WideAlias)) == 24
+LibC.exit(21) unless instance_sizeof(Child | Other) == 24
+LibC.exit(22) unless instance_sizeof(Child | Wide) == 24
+LibC.exit(23) unless instance_sizeof(typeof(Child.new(1_i64, 2_u8))) == 32
+LibC.exit(24) unless bytes(Tiny) == 8
+LibC.exit(25) unless instance_sizeof(
+  Wide
+) == 24
+
+child = Child.new(17_i64, 3_u8)
+other = Other.new(9_i64, 0_u8)
+LibC.exit(26) unless instance_sizeof(typeof(child, other)) == 24
+LibC.exit(33) unless instance_sizeof((typeof(child))) == 32
+LibC.exit(35) unless instance_sizeof(typeof(child) | Other) == 24
+LibC.exit(36) unless instance_sizeof(Box(typeof (child))) == 16
+LibC.exit(39) unless instance_sizeof(Tag({typeof: Tiny})) == 4
+LibC.exit(40) unless instance_sizeof(Child | NoReturn) == 32
+
+ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
+LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24
+LibC.exit(38) unless instance_sizeof(typeof(ordinary.class())) == 24
+
+# A typeof payload is checked without being evaluated.
+def stop_with_child(stop : Bool) : Child
+  LibC.exit(27) if stop
+  Child.new(1_i64, 2_u8)
+end
+LibC.exit(28) unless instance_sizeof(typeof(stop_with_child(true))) == 32
+
+LibC.exit(29) unless sizeof(StaticArray(UInt8, instance_sizeof(Wide))) == 24
+LibC.exit(30) unless sizeof(UInt8[instance_sizeof(Wide)]) == 24
+
+# The inherited operation must copy the concrete receiver's whole allocation.
+size = child.instance_bytes
+LibC.exit(31) unless size == 32
+LibC.exit(34) unless child.instance_bytes_via_typeof == 32
+memory = LibC.malloc(size.to_u64!)
+LibC.memcpy(memory, child.as(Void*), size.to_u64!)
+copied = memory.as(Child)
+LibC.exit(32) unless copied.tail == 42_i64
+LibC.free(memory)
+LibC.exit(0)
+CR
+
+compile() {
+  local tool="$1"
+  local source="$2"
+  local out="$3"
+  if [[ "$tool" == crystal ]]; then
+    "$safe" "$crystal" 35 4096 build --prelude=empty --link-flags=-fuse-ld=/usr/bin/ld "$source" -o "$out"
+  else
+    "$safe" "$compiler" 35 4096 --no-prelude --no-ast-cache --no-llvm-cache "$source" -o "$out"
+  fi
+}
+
+for tool in crystal adamas; do
+  if ! compile "$tool" "$work/positive.cr" "$work/positive" > "$work/$tool.log" 2>&1; then
+    cat "$work/$tool.log" >&2
+    exit 1
+  fi
+  if "$safe" "$work/positive" 5 512 >> "$work/$tool.log" 2>&1; then
+    echo "PASS[$tool] exact sizes, typeof, type arguments and inherited copy"
+  else
+    status=$?
+    cat "$work/$tool.log" >&2
+    echo "FAIL[$tool] positive fixture exited $status" >&2
+    exit 1
+  fi
+done
+
+reject() {
+  local label="$1"
+  local expression="$2"
+  local pattern="$3"
+  cp "$work/types.cr" "$work/reject.cr"
+  printf '%s\n' 'local = Child.new(1_i64, 2_u8)' "$expression" >> "$work/reject.cr"
+  for tool in crystal adamas; do
+    local status=0
+    compile "$tool" "$work/reject.cr" "$work/reject" > "$work/$tool.log" 2>&1 || status=$?
+    if [[ "$status" != 1 ]] || ! grep -Eqi "$pattern" "$work/$tool.log"; then
+      cat "$work/$tool.log" >&2
+      echo "FAIL[$tool/$label] expected diagnostic and exit 1, got $status" >&2
+      exit 1
+    fi
+  done
+}
+
+class_only='instance_sizeof can only be used with a class'
+syntax='expecting|unexpected|expected'
+reject primitive 'LibC.exit(instance_sizeof(Int32))' "$class_only"
+reject primitive_alias 'LibC.exit(instance_sizeof(Word))' "$class_only"
+reject struct 'LibC.exit(instance_sizeof(Pair))' "$class_only"
+reject module 'LibC.exit(instance_sizeof(Mark))' "$class_only"
+reject pointer 'LibC.exit(instance_sizeof(Wide*))' "$class_only"
+reject tuple 'LibC.exit(instance_sizeof({Wide, Wide}))' "$class_only"
+reject static_array 'LibC.exit(instance_sizeof(Wide[2]))' "$class_only"
+reject nil 'LibC.exit(instance_sizeof(Nil))' "$class_only"
+reject void 'LibC.exit(instance_sizeof(Void))' "$class_only"
+reject void_union 'LibC.exit(instance_sizeof(Child | Void))' "$class_only"
+reject no_return 'LibC.exit(instance_sizeof(NoReturn))' "$class_only"
+reject nilable 'LibC.exit(instance_sizeof(Child?))' "$class_only"
+reject union 'LibC.exit(instance_sizeof(Tiny | Child))' "$class_only"
+reject metaclass 'LibC.exit(instance_sizeof(Wide.class))' "$class_only"
+reject metaclass_alias 'LibC.exit(instance_sizeof(WideClass))' "$class_only"
+reject typeof_metaclass 'LibC.exit(instance_sizeof(typeof(local.class)))' "$class_only"
+reject typeof_metaclass_call 'LibC.exit(instance_sizeof(typeof(local.class())))' "$class_only"
+reject typeof_metaclass_union 'LibC.exit(instance_sizeof(typeof(local.class) | String))' "$class_only"
+reject grouped_typeof_metaclass 'LibC.exit(instance_sizeof((typeof((local.class)))))' "$class_only"
+reject typeof_class_literal 'LibC.exit(instance_sizeof(typeof(Child)))' "$class_only"
+reject unapplied_generic 'LibC.exit(instance_sizeof(Box))' 'uninstantiated generic'
+reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
+reject value_operand 'LibC.exit(instance_sizeof(local))' "$syntax"
+reject empty_operand 'LibC.exit(instance_sizeof())' "$syntax"
+reject extra_operand 'LibC.exit(instance_sizeof(Tiny, Child))' "$syntax"
+reject macro_output 'LibC.exit({{ instance_sizeof(Tiny) }})' "can't execute InstanceSizeOf in a macro"
+reject macro_binding '{% value = instance_sizeof(Tiny) %}' "can't execute InstanceSizeOf in a macro"
+echo "PASS[crystal/adamas] invalid operand diagnostics"

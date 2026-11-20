@@ -2303,8 +2303,11 @@ module Adamas
         end
 
         getter args : Array(ExprId)
+        # For instance_sizeof, args contains the type spelling followed by
+        # the parsed typeof atoms of that type, in source order.
+        getter instance : Bool
 
-        def initialize(@span : Span, @args : Array(ExprId))
+        def initialize(@span : Span, @args : Array(ExprId), @instance : Bool = false)
         end
       end
 

@@ -43,6 +43,44 @@ describe Adamas::Compiler::LSP::AstCache do
     File.delete(cache_path) if cache_path && File.exists?(cache_path)
   end
 
+  it "preserves the size operator and its type operand" do
+    dir = File.join(Dir.tempdir, "lsp_ast_cache_sizeof_#{Random::Secure.hex(6)}")
+    FileUtils.mkdir_p(dir)
+    path = File.join(dir, "sample.cr")
+    cache_path = Adamas::Compiler::LSP::AstCache.cache_path(path)
+
+    source = <<-CR
+    sizeof(Probe)
+    instance_sizeof(Box(typeof(value)) | typeof(other))
+    CR
+    File.write(path, source)
+
+    lexer = Adamas::Compiler::Frontend::Lexer.new(source)
+    parser = Adamas::Compiler::Frontend::Parser.new(lexer, recovery_mode: true)
+    program = parser.parse_program
+    parser.diagnostics.should be_empty
+    arena = program.arena.as(Adamas::Compiler::Frontend::AstArena)
+
+    Adamas::Compiler::LSP::AstCache.new(arena, program.roots, lexer.string_pool).save(path)
+    loaded = Adamas::Compiler::LSP::AstCache.load(path).not_nil!
+    sizeof_node = loaded.arena[loaded.roots[0]].as(Adamas::Compiler::Frontend::SizeofNode)
+    instance_sizeof_node = loaded.arena[loaded.roots[1]].as(Adamas::Compiler::Frontend::SizeofNode)
+
+    sizeof_node.instance.should be_false
+    instance_sizeof_node.instance.should be_true
+    type = loaded.arena[instance_sizeof_node.args.first].as(Adamas::Compiler::Frontend::IdentifierNode)
+    String.new(type.name).should eq("Box(typeof(value)) | typeof(other)")
+    names = instance_sizeof_node.args[1..].map do |id|
+      typeof_node = loaded.arena[id].as(Adamas::Compiler::Frontend::TypeofNode)
+      operand = loaded.arena[typeof_node.args.first].as(Adamas::Compiler::Frontend::IdentifierNode)
+      String.new(operand.name)
+    end
+    names.should eq(["value", "other"])
+  ensure
+    FileUtils.rm_rf(dir) if dir
+    File.delete(cache_path) if cache_path && File.exists?(cache_path)
+  end
+
   it "roundtrips forall parameter names for implicit and explicit return types" do
     dir = File.join(Dir.tempdir, "lsp_ast_cache_forall_#{Random::Secure.hex(6)}")
     FileUtils.mkdir_p(dir)

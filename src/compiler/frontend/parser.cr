@@ -5354,10 +5354,19 @@ module Adamas
 
         # Type annotations still store source text. Validate their typeof atom
         # with the same expression parser before retaining its exact source.
+        @instance_sizeof_typeofs : Array(ExprId)? = nil
+
         private def parse_typeof_annotation : Slice(UInt8)?
           start_token = current_token
-          expression = parse_typeof
+          collector = @instance_sizeof_typeofs
+          @instance_sizeof_typeofs = nil
+          begin
+            expression = parse_typeof
+          ensure
+            @instance_sizeof_typeofs = collector
+          end
           return nil if expression.invalid?
+          collector.try &.<< expression
           end_token = previous_token
           return nil unless end_token
           retained_token_span_slice(start_token, end_token)
@@ -5380,6 +5389,10 @@ module Adamas
           end
           advance # consume (
           skip_trivia
+
+          if slice_eq?(sizeof_token.slice, "instance_sizeof")
+            return parse_instance_sizeof_argument(sizeof_token)
+          end
 
           args_b = ExprIdBuffer.new(2)
 
@@ -5431,6 +5444,62 @@ module Adamas
               args_b.to_a
             )
           )
+        end
+
+        # instance_sizeof accepts one type and never evaluates a value operand.
+        private def parse_instance_sizeof_argument(keyword : Token) : ExprId
+          skip_type_list_continuation
+          start = current_token
+          if start.kind == Token::Kind::Identifier && !is_constant_name?(start.slice)
+            emit_unexpected(start)
+            return PREFIX_ERROR
+          end
+          typeofs = [] of ExprId
+          previous_typeofs = @instance_sizeof_typeofs
+          @instance_sizeof_typeofs = typeofs
+          begin
+            type = parse_bare_proc_type
+          ensure
+            @instance_sizeof_typeofs = previous_typeofs
+          end
+          skip_type_list_continuation
+          unless type && current_token.kind == Token::Kind::RParen
+            emit_unexpected(current_token)
+            return PREFIX_ERROR
+          end
+
+          close = current_token
+          advance
+          arg = @arena.add_typed(IdentifierNode.new(start.span, @string_pool.intern(type)))
+          @arena.add_typed(SizeofNode.new(keyword.span.cover(close.span), [arg] + typeofs, instance: true))
+        end
+
+        # Annotation generics and tuples retain their spelling. Keep any typeof
+        # atoms they contain when a consumer needs the actual expression AST.
+        private def skip_balanced_annotation_args(opening : Token::Kind, closing : Token::Kind, collect_typeofs : Bool = true) : Bool
+          advance
+          depth = 1
+          while depth > 0 && current_token.kind != Token::Kind::EOF
+            kind = current_token.kind
+            if collect_typeofs && @instance_sizeof_typeofs
+              if kind == Token::Kind::Typeof && peek_next_non_trivia.kind == Token::Kind::LParen
+                return false unless parse_typeof_annotation
+                next
+              elsif kind == Token::Kind::Sizeof
+                # A constant size argument handles its own operands.
+                advance
+                skip_trivia
+                if current_token.kind == Token::Kind::LParen
+                  skip_balanced_annotation_args(Token::Kind::LParen, Token::Kind::RParen, collect_typeofs: false)
+                end
+                next
+              end
+            end
+            depth += 1 if kind == opening
+            depth -= 1 if kind == closing
+            advance
+          end
+          true
         end
 
         # Phase 42: Parse pointerof (pointer to variable/expression)
@@ -17595,17 +17664,7 @@ current_token.kind == Token::Kind::Identifier &&
             # Handle generic parameters: Type(A, B, C)
             if current_token.kind == Token::Kind::LParen
               had_generic_args = true
-              advance # consume (
-              paren_depth = 1
-
-              while paren_depth > 0 && current_token.kind != Token::Kind::EOF
-                if current_token.kind == Token::Kind::LParen
-                  paren_depth += 1
-                elsif current_token.kind == Token::Kind::RParen
-                  paren_depth -= 1
-                end
-                advance
-              end
+              return nil unless skip_balanced_annotation_args(Token::Kind::LParen, Token::Kind::RParen)
               skip_trivia
             end
 
@@ -17637,16 +17696,7 @@ current_token.kind == Token::Kind::Identifier &&
 
             if current_token.kind == Token::Kind::LParen
               had_generic_args = true
-              advance
-              paren_depth = 1
-              while paren_depth > 0 && current_token.kind != Token::Kind::EOF
-                if current_token.kind == Token::Kind::LParen
-                  paren_depth += 1
-                elsif current_token.kind == Token::Kind::RParen
-                  paren_depth -= 1
-                end
-                advance
-              end
+              return nil unless skip_balanced_annotation_args(Token::Kind::LParen, Token::Kind::RParen)
               skip_trivia
             end
 
@@ -17659,17 +17709,7 @@ current_token.kind == Token::Kind::Identifier &&
             return Slice.new(start_ptr, end_ptr - start_ptr)
           when Token::Kind::LBrace
             # Tuple or named tuple: {A, B} or {name: A, age: B}
-            advance # consume {
-            brace_depth = 1
-
-            while brace_depth > 0 && current_token.kind != Token::Kind::EOF
-              if current_token.kind == Token::Kind::LBrace
-                brace_depth += 1
-              elsif current_token.kind == Token::Kind::RBrace
-                brace_depth -= 1
-              end
-              advance
-            end
+            return nil unless skip_balanced_annotation_args(Token::Kind::LBrace, Token::Kind::RBrace)
             skip_trivia
 
             end_token = previous_token.not_nil!

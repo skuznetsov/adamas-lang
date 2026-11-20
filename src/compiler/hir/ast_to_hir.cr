@@ -4282,8 +4282,8 @@ module Adamas::HIR
     # redispatch through `self`. Preserve the concrete runtime reference owner
     # only for that structural wrapper shape; ordinary inherited Object bodies
     # keep their existing ancestor-owned lowering. A body inherited from any
-    # other reference ancestor keeps the receiver owner exactly when one of
-    # its self dispatches resolves differently for that receiver.
+    # other reference ancestor keeps the receiver owner when it queries the
+    # receiver instance layout or dispatches differently on that receiver.
     private def preserve_requested_runtime_reference_wrapper_owner?(
       requested_name : String,
       resolved_name : String,
@@ -4392,7 +4392,9 @@ module Adamas::HIR
           end
         end
         body.each { |expr_id| collect_inherited_body_local_names(expr_id, arena, locals) }
-        body.each { |expr_id| collect_inherited_body_self_calls(expr_id, arena, locals, calls) }
+        body.each do |expr_id|
+          return true if scan_inherited_body_receiver_uses(expr_id, arena, locals, calls)
+        end
 
         calls.each do |call|
           method_name, arity = call
@@ -4450,17 +4452,20 @@ module Adamas::HIR
       end
     end
 
-    # Receiverless and `self.` calls, with their positional arity.
-    private def collect_inherited_body_self_calls(
+    # Return true when the body needs the concrete receiver layout. Collect
+    # receiverless and `self.` calls for the transitive part of the walk.
+    private def scan_inherited_body_receiver_uses(
       expr_id : Adamas::Compiler::Frontend::ExprId,
       arena : Adamas::Compiler::Frontend::ArenaLike,
       locals : Set(String),
       calls : Array(Tuple(String, Int32)),
-    ) : Nil
-      return if expr_id.index < 0 || expr_id.index >= arena.size
+    ) : Bool
+      return false if expr_id.index < 0 || expr_id.index >= arena.size
 
       node = arena[expr_id]
       case node
+      when Adamas::Compiler::Frontend::SizeofNode
+        return true if node.instance
       when Adamas::Compiler::Frontend::CallNode
         callee = arena[node.callee]
         case callee
@@ -4481,8 +4486,19 @@ module Adamas::HIR
         end
       end
 
-      Adamas::Compiler::Frontend::NodeDispatch.get_child_exprs(arena, expr_id).each do |child_id|
-        collect_inherited_body_self_calls(child_id, arena, locals, calls)
+      Adamas::Compiler::Frontend::NodeDispatch.get_child_exprs(arena, expr_id).any? do |child_id|
+        scan_inherited_body_receiver_uses(child_id, arena, locals, calls)
+      end
+    end
+
+    private def has_instance_layout_query?(
+      expr_id : Adamas::Compiler::Frontend::ExprId,
+      arena : Adamas::Compiler::Frontend::ArenaLike,
+    ) : Bool
+      node = arena[expr_id]
+      return true if node.is_a?(Adamas::Compiler::Frontend::SizeofNode) && node.instance
+      Adamas::Compiler::Frontend::NodeDispatch.get_child_exprs(arena, expr_id).any? do |child_id|
+        has_instance_layout_query?(child_id, arena)
       end
     end
 
@@ -4580,7 +4596,8 @@ module Adamas::HIR
         end
         same_method_delegate || case_equality_delegate || inequality_delegate ||
           object_wrapper_forwards_self_to_argument?(resolved_def, source_arena) ||
-          object_wrapper_result_is_self?(resolved_def, source_arena)
+          object_wrapper_result_is_self?(resolved_def, source_arena) ||
+          body.any? { |expr_id| has_instance_layout_query?(expr_id, source_arena) }
       ensure
         @arena = old_arena
       end
@@ -20654,6 +20671,8 @@ module Adamas::HIR
           end
         end
         mapped || name
+      when Adamas::Compiler::Frontend::SizeofNode
+        instance_size_type_argument(node) if node.instance
       when Adamas::Compiler::Frontend::NumberNode
         (safe_slice_to_string(node.value) || "")
       when Adamas::Compiler::Frontend::PathNode
@@ -20767,6 +20786,8 @@ module Adamas::HIR
            Adamas::Compiler::Frontend::NumberNode,
            Adamas::Compiler::Frontend::SelfNode
         true
+      when Adamas::Compiler::Frontend::SizeofNode
+        node.instance
       when Adamas::Compiler::Frontend::IndexNode
         # `self[i]` is always an index call on the receiver value (or on the
         # class in a class method), never `StaticArray(Self, i)` type sugar.
@@ -28708,7 +28729,7 @@ module Adamas::HIR
         ivar_idx += 1
       end
 
-      max_align = max_ivar_alignment(new_ivars, is_c_struct)
+      max_align = max_ivar_alignment(new_ivars, is_c_struct, is_struct)
       offset = align_offset(offset, max_align)
 
       ivars.clear
@@ -45657,7 +45678,7 @@ module Adamas::HIR
           ivar_aligns = ivars.map { |iv| "#{iv.name}:#{type_alignment(iv.type, is_c_struct)}" }.join(", ")
           STDERR.puts "[REG_CONCRETE_PHASE] class=#{class_name} phase=before_align ivars=[#{ivar_aligns}]"
         end
-        max_align = max_ivar_alignment(ivars, is_c_struct)
+        max_align = max_ivar_alignment(ivars, is_c_struct, is_struct)
         offset = align_offset(offset, max_align)
       end
       STDERR.puts "[REG_CONCRETE_PHASE] class=#{class_name} phase=after_align ivars=#{ivars.size} offset=#{offset}" if trace_concrete_phase
@@ -46366,7 +46387,7 @@ module Adamas::HIR
           end
           layout_owner_context_restore(saved_ctx)
           # Align total size to max field alignment
-          max_align = max_ivar_alignment(new_ivars, is_c_struct)
+          max_align = max_ivar_alignment(new_ivars, is_c_struct, info.is_struct)
           offset = align_offset(offset, max_align)
 
           # Check if anything changed
@@ -46417,9 +46438,10 @@ module Adamas::HIR
       return false unless info.is_struct && info.ivars.empty?
       prefix = "ReferenceStorage("
       return false unless class_name.starts_with?(prefix) && class_name.ends_with?(')')
-      ref_info = @class_info[class_name[prefix.size...-1]]?
+      ref_name = class_name[prefix.size...-1]
+      ref_info = @class_info[ref_name]?
       return false unless ref_info && !ref_info.is_struct
-      size = {ref_info.size, 4}.max
+      size = reference_instance_layout_size(ref_name, ref_info).to_i
       return false if size == info.size
       new_info = ClassInfo.new(info.name, info.type_ref, info.ivars, info.class_vars,
         size, info.is_struct, info.parent_name)
@@ -46454,7 +46476,7 @@ module Adamas::HIR
         ivar_idx += 1
       end
       layout_owner_context_restore(saved_ctx)
-      max_align = max_ivar_alignment(new_ivars, is_c_struct)
+      max_align = max_ivar_alignment(new_ivars, is_c_struct, info.is_struct)
       offset = align_offset(offset, max_align)
       new_info = ClassInfo.new(info.name, info.type_ref, new_ivars, info.class_vars,
         offset, info.is_struct, info.parent_name)
@@ -46581,7 +46603,7 @@ module Adamas::HIR
     # Shared candidate filter + monomorphization for layout purposes, used by
     # the B1a pre-lowering fixpoint above and the B1c on-demand path in
     # type_size. Returns true only when a monomorphization was performed.
-    private def try_monomorphize_layout_candidate(type_name : String) : Bool
+    private def try_monomorphize_layout_candidate(type_name : String, *, reference_instance : Bool = false) : Bool
       resolved = resolve_type_alias_chain(type_name)
       return false if resolved != type_name && @class_info.has_key?(resolved)
       split = split_generic_base_and_args(resolved)
@@ -46598,11 +46620,10 @@ module Adamas::HIR
       when "StaticArray", "Tuple", "Proc", "Pointer", "Union"
         return false
       end
-      # Only value structs corrupt: a class field is pointer-sized, so the
-      # fallback was already correct and forcing the mono would only burn
-      # memory on instantiations lowering may never need.
+      # Reference carriers already have a fixed size. Materialize a class
+      # template only for a consumer of its instance layout.
       template = @generic_templates[template_base]?
-      return false unless template && template.is_struct
+      return false unless template && template.is_struct != reference_instance
       type_args = split_generic_type_args(split.args)
       return false if type_args.empty?
       monomorphize_generic_class(split.base, type_args, resolved)
@@ -67721,8 +67742,9 @@ module Adamas::HIR
       max_align
     end
 
-    private def max_ivar_alignment(ivars : Array(IVarInfo), is_c_struct : Bool) : Int32
-      current_max = 0
+    private def max_ivar_alignment(ivars : Array(IVarInfo), is_c_struct : Bool, is_struct : Bool = true) : Int32
+      # Every reference instance starts with an aligned Int32 type ID.
+      current_max = is_struct ? 0 : 4
       idx = 0
       while idx < ivars.size
         align = type_alignment(ivars[idx].type, is_c_struct)
@@ -71881,8 +71903,6 @@ module Adamas::HIR
         TypeRef::INT32
       when "object_id"
         TypeRef::UINT64
-      when "class"
-        TypeRef::STRING # .class in our compiler returns the class name string
       else
         nil
       end
@@ -90318,6 +90338,11 @@ module Adamas::HIR
       @pending_normal_exit_calls.clear
       validate_recursive_struct_results
 
+      # Keep unevaluated expressions available through source-call validation,
+      # then discard their HIR before the module reaches the runtime pipeline.
+      @instance_layout_type_queries.each { |name| @module.remove_function(name) }
+      @instance_layout_type_queries.clear
+
       if phase_stats
         after3 = @module.function_count
         t3 = Time.instant
@@ -99648,7 +99673,9 @@ module Adamas::HIR
       # sizeof(T) returns the size of type T in bytes
       # For basic types, we can compute this at compile time
       size = pointer_word_bytes_i64 # Default pointer size
-      if arg = node.args.first?
+      if node.instance
+        size = lower_instance_sizeof(ctx, node)
+      elsif arg = node.args.first?
         if name = stringify_type_expr(arg)
           size = size_for_type_name(name)
         end
@@ -99656,6 +99683,131 @@ module Adamas::HIR
       lit = Literal.new(ctx.next_id, TypeRef::INT32, size)
       ctx.emit(lit)
       lit.id
+    end
+
+    private def lower_instance_sizeof(ctx : LoweringContext, node : Adamas::Compiler::Frontend::SizeofNode) : Int64
+      operand = @arena[node.args.first].as(Adamas::Compiler::Frontend::IdentifierNode)
+      source = identifier_name_text(operand)
+      owner = @current_class || @current_namespace_override
+      return instance_size_for_type_name(source, owner, node) if node.args.size == 1
+
+      name = with_typeof_local_bindings(ctx) do
+        String.build do |io|
+          offset = 0
+          (1...node.args.size).each do |index|
+            query = @arena[node.args[index]].as(Adamas::Compiler::Frontend::TypeofNode)
+            start = query.span.start_offset - operand.span.start_offset
+            finish = query.span.end_offset - operand.span.start_offset
+            if start < offset || finish > source.bytesize
+              raise LoweringError.new("cannot locate typeof in instance_sizeof", node)
+            end
+            io << source.byte_slice(offset, start - offset)
+            resolved = instance_sizeof_typeof_name(ctx, query)
+            if split_union_type_name(resolved).size > 1
+              io << '(' << resolved << ')'
+            else
+              io << resolved
+            end
+            offset = finish
+          end
+          io << source.byte_slice(offset)
+        end
+      end
+      instance_size_for_type_name(name, owner, node)
+    end
+
+    @instance_layout_type_queries = [] of String
+
+    private def instance_sizeof_typeof_name(ctx : LoweringContext, node : Adamas::Compiler::Frontend::TypeofNode) : String
+      # Check unevaluated expressions with ordinary dispatch and source value
+      # facts. A carrier TypeRef alone cannot distinguish C from C.class.
+      function = @module.create_generated_function("__instance_layout_type_query", TypeRef::VOID)
+      @instance_layout_type_queries << function.name
+      context = LoweringContext.new(function, @module, @arena)
+      ctx.all_locals.each do |name, value|
+        boxed = ctx.lookup_boxed_local_for_local(name, value)
+        type = boxed.try(&.payload_type) || enum_tracked_type(ctx, value)
+        param = function.add_param(name, type)
+        context.register_type(param.id, type)
+        context.register_local(name, param.id)
+        context.mark_type_literal(param.id) if ctx.type_literal?(value)
+        context.register_source_value_facts(param.id, source_block_result_value_facts(ctx, value)) unless boxed
+        if identity = ctx.runtime_type_identity?(value)
+          context.mark_runtime_type_identity(param.id, identity)
+        end
+      end
+      scope = enter_method_body_lowering_scope(TypeRef::VOID)
+      old_enum_value_types = @enum_value_types
+      old_type_literal_values = @type_literal_values
+      @enum_value_types = nil
+      @type_literal_values = Set(ValueId).new
+      begin
+        names = node.args.flat_map do |expr|
+          value = lower_expr(context, expr)
+          source_block_result_value_facts(context, value).map do |type, literal|
+            proc_source_type_name(type, literal)
+          end
+        end
+        names.empty? ? "NoReturn" : names.uniq.join(" | ")
+      ensure
+        @enum_value_types = old_enum_value_types
+        @type_literal_values = old_type_literal_values
+        restore_method_body_lowering_scope(scope)
+      end
+    end
+
+    private def instance_size_for_type_name(source : String, owner : String?, node : Adamas::Compiler::Frontend::Node) : Int64
+      validate_source_type_annotation!(source, owner, node)
+      name = strip_fully_grouped_type_name(substitute_type_params_in_type_name(source.strip))
+      name = owner if owner && name == "self"
+      name = strip_fully_grouped_type_name(resolve_type_alias_chain(name, preserve_abstract_int: true))
+      if proc_annotation_has_type_literal_arm?(name)
+        raise LoweringError.new("instance_sizeof can only be used with a class, but #{name} is a metaclass or contains one", node)
+      end
+
+      variants = split_union_type_name(name).map do |variant|
+        type = type_ref_for_name(variant)
+        # Source Void contributes Nil to a union. The compiler's internal
+        # Void sentinel is otherwise dropped by type combination.
+        type = TypeRef::NIL if type == TypeRef::VOID
+        ensure_sizeof_layout(get_type_name_from_ref(type), reference_instance: true)
+        type
+      end
+      type = array_literal_element_type(variants)
+      canonical_name = type ? get_type_name_from_ref(type) : name
+      info = @class_info[canonical_name]?
+      return reference_instance_layout_size(canonical_name, info) if info && !info.is_struct && info.size >= 4
+
+      if @generic_templates.has_key?(canonical_name) || BUILTIN_GENERIC_BASES.includes?(canonical_name) ||
+         canonical_name == "Union" || canonical_name == "Indexable"
+        raise LoweringError.new("can't take instance size of uninstantiated generic type #{canonical_name}", node)
+      end
+
+      # These reference types also exist in Crystal's program without a prelude.
+      case canonical_name
+      when "String"                                    then reference_instance_layout_size(canonical_name, nil)
+      when "Object", "Reference", "Exception", "Regex" then 4_i64
+      else
+        base = strip_generic_args(canonical_name)
+        return 4_i64 if (base == "Array" || base == "Hash") && !@generic_templates.has_key?(base)
+        raise LoweringError.new("instance_sizeof can only be used with a class, but #{name} has no class instance layout", node)
+      end
+    end
+
+    private def reference_instance_layout_size(name : String, info : ClassInfo?) : Int64
+      # String's trailing byte is implicit in the runtime allocation layout.
+      return align_offset(STRING_DATA_OFFSET + 1, 4).to_i64 if name == "String"
+      {info.try(&.size) || 0, 4}.max.to_i64
+    end
+
+    private def ensure_sizeof_layout(name : String, *, reference_instance : Bool = false) : Nil
+      return if @class_info.has_key?(name)
+      return unless @layout_mono_in_progress.add?(name)
+      begin
+        try_monomorphize_layout_candidate(name, reference_instance: reference_instance)
+      ensure
+        @layout_mono_in_progress.delete(name)
+      end
     end
 
     private def lower_offsetof(ctx : LoweringContext, node : Adamas::Compiler::Frontend::OffsetofNode) : ValueId
@@ -99688,15 +99840,7 @@ module Adamas::HIR
         # A sizeof-only use may precede allocation and ordinary deferred
         # monomorphization. Complete a concrete value template before reading
         # its layout, just as inline field layout does on demand.
-        unless @class_info.has_key?(canonical_name)
-          if @layout_mono_in_progress.add?(canonical_name)
-            begin
-              try_monomorphize_layout_candidate(canonical_name)
-            ensure
-              @layout_mono_in_progress.delete(canonical_name)
-            end
-          end
-        end
+        ensure_sizeof_layout(canonical_name)
         type_size(type_ref).to_i64
       end
     end
@@ -125871,7 +126015,8 @@ module Adamas::HIR
 
           # Direct ivar access on another object: obj.@ivar
           # Lower as field get when no args/block are present.
-          if method_name.starts_with?('@') && call_args.empty? && block_expr.nil? && block_pass_expr.nil?
+          if (method_name.starts_with?('@') || method_name == "class") &&
+             call_args.empty? && block_expr.nil? && block_pass_expr.nil?
             return lower_member_access(ctx, callee_node)
           end
 
@@ -154586,7 +154731,17 @@ module Adamas::HIR
 
       if member_name == "class"
         type_name = get_type_name_from_ref(receiver_type)
-        unless type_name.empty?
+        selected = resolve_call_target(CallResolutionInput.new(
+          func_name: "#{type_name}#class",
+          arg_count: 0,
+          arg_types: nil,
+          has_block: false,
+          has_splat: false,
+          has_named: false,
+          named_names: nil,
+        ))
+        if !type_name.empty? &&
+           (!selected || source_primitive_kind_for_exact_target(selected.def_node, selected.source_arena) == "class")
           lit_id = lower_type_literal_from_name(ctx, type_name)
           ctx.mark_dot_class_literal(lit_id)
           ctx.mark_dot_class_source(lit_id, object_id) if virtual_class_receiver_type?(receiver_type)
@@ -167824,6 +167979,9 @@ module Adamas::HIR
 
     private def numeric_constant_type_arg(param : String) : String?
       return nil if param.empty?
+      if param.starts_with?("instance_sizeof") && param.byte_slice("instance_sizeof".bytesize).lstrip.starts_with?('(')
+        return instance_size_type_argument(param)
+      end
       return nil unless ascii_upper_alpha?(param.to_unsafe[0]) || param.starts_with?("::")
       return nil if param.includes?('(') || param.includes?(' ') || param.includes?('|')
       full_name = resolve_constant_name_in_context(param)
@@ -167831,6 +167989,29 @@ module Adamas::HIR
       value = resolve_constant_to_i64(full_name)
       return nil unless value
       value.to_s
+    end
+
+    private def instance_size_type_argument(source : String) : String
+      parsed = parse_macro_literal_program(source)
+      unless parsed && parsed[1].size == 1
+        raise LoweringError.new("invalid instance_sizeof type argument")
+      end
+      with_arena(parsed[0]) do
+        node = @arena[parsed[1].first]
+        unless node.is_a?(Adamas::Compiler::Frontend::SizeofNode) && node.instance
+          raise LoweringError.new("invalid instance_sizeof type argument")
+        end
+        instance_size_type_argument(node)
+      end
+    end
+
+    private def instance_size_type_argument(node : Adamas::Compiler::Frontend::SizeofNode) : String
+      arg = @arena[node.args.first]
+      name = arg.is_a?(Adamas::Compiler::Frontend::IdentifierNode) ? safe_slice_to_string(arg.name) : nil
+      unless name && node.args.size == 1
+        raise LoweringError.new("invalid constant value in instance_sizeof type argument", node)
+      end
+      instance_size_for_type_name(name, @current_class || @current_namespace_override, node).to_s
     end
 
     private def resolve_generic_type_param_name(raw_param : String) : String
