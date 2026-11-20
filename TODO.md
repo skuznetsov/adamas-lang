@@ -1,5 +1,21 @@
 ### Recursive source result replay
 
+- [x] Follow the first invocation of an owned lazy class-variable initializer
+  when proving a normal exit through recursive HIR. The existing once-flag
+  return is insufficient if evaluation of the source initializer never
+  returns. `lazy_classvar_normal_exit_repro.sh` fails on the parent, matches
+  Crystal 1.22.3 in eager and lazy HIR, and rejects a missing method in the
+  reachable tail. All 28 focused HIR specs pass, including a terminal first
+  invocation with the cached return still present.
+- [ ] Fresh S1-to-S2 at source seal
+  `9b56ff9c434b050bc0c97bfdb31f3bb06cc50acc4b419e10fe54b111e122fe73`
+  stops at the pending result in `CLI#run_check` on installed 1.22.3 (204s)
+  and bundled 1.18.2 (207s), without emitting S2. The reduced collector
+  now traverses the `Crystal::Hasher` and `Crystal::System::Env` class
+  initializers. The next unresolved normal-exit proof needs source bodies
+  still deferred to the ordinary pending queue, including
+  `String.check_capacity_in_bounds` and `Sync::RWLock#lock_read`.
+
 - [x] Prove a path through a generated allocator using its current checked
   call and the exact initializer receipt. The allocator has no source Def
   or arena. Reject stale allocator layouts and a replaced initializer even

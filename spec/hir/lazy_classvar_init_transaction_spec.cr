@@ -165,11 +165,15 @@ class Adamas::HIR::AstToHir
     !!(function && owned && function.same?(owned))
   end
 
+  def __test_classvar_normal_exit?(caller : Function) : Bool
+    source_checked_normal_exit?(caller)
+  end
+
   def __test_classvar_partial_shape_before_suspend : Tuple(Int32, Int32)
     {@spec_classvar_blocks_before_suspend, @spec_classvar_instructions_before_suspend}
   end
 
-  def lower_expr(ctx : LoweringContext, expr_id : ExprId) : ValueId
+  def lower_expr(ctx : LoweringContext, expr_id : ExprId, *, result_discarded : Bool = false) : ValueId
     if !@spec_classvar_pending_injected &&
        ctx.function.name == @spec_classvar_pending_function &&
        expr_id == @spec_classvar_pending_expr_id
@@ -183,7 +187,7 @@ class Adamas::HIR::AstToHir
       )
     end
 
-    previous_def
+    previous_def(ctx, expr_id, result_discarded: result_discarded)
   end
 
   def __test_seed_unowned_completed_classvar_function(name : String) : Function
@@ -361,6 +365,24 @@ describe "lazy classvar initializer suspension transaction" do
     converter.module.has_function_with_body?(init_name).should be_true
     converter.__test_classvar_init_status(init_name)[4].should be_true
     converter.__test_classvar_init_status(init_name)[2].should be_false
+  end
+
+  it "requires a normal exit from the first call even if the already-set branch returns" do
+    converter, arena, _, _, _, key = lazy_classvar_init_pending_fixture
+    init_name = converter.__test_classvar_init_name("LazyInitPendingOwner", "target")
+    caller = converter.__test_classvar_caller_context(arena)
+    converter.__test_force_classvar_init_again(key, init_name, caller).should be_nil
+    caller.emit(Adamas::HIR::Call.without_receiver(
+      caller.next_id, Adamas::HIR::TypeRef::VOID, init_name, [] of Adamas::HIR::ValueId,
+    ))
+    caller.terminate(Adamas::HIR::Return.new(nil))
+
+    converter.__test_classvar_normal_exit?(caller.function).should be_true
+    initializer = converter.module.function_by_name(init_name).not_nil!
+    guard = initializer.get_block(initializer.entry_block).terminator.as(Adamas::HIR::Branch)
+    initializer.get_block(guard.then_block).terminator.should be_a(Adamas::HIR::Return)
+    initializer.get_block(guard.else_block).terminator = Adamas::HIR::Unreachable.new
+    converter.__test_classvar_normal_exit?(caller.function).should be_false
   end
 
   it "discards a suspended body, restores ambient state, and retries the exact owner arena" do

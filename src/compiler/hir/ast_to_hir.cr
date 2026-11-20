@@ -119820,11 +119820,12 @@ module Adamas::HIR
           when ExternCall
             break if instruction.noreturn
           when Call
-            target = normal_exit_call_target(function, instruction) || break
+            callee_entry = normal_exit_call_entry(function, instruction) || break
+            target, target_entry = callee_entry
             unless returns.includes?(target)
               (waiting[target] ||= [] of {Function, BlockId, Int32}) << {function, block_id, index + 1}
-              if visited.add?({target, target.entry_block})
-                work << {target, target.entry_block, 0}
+              if visited.add?({target, target_entry})
+                work << {target, target_entry, 0}
               end
               break
             end
@@ -119865,10 +119866,18 @@ module Adamas::HIR
       branch.then_block
     end
 
-    private def normal_exit_call_target(caller : Function, call : Call) : Function?
+    private def normal_exit_call_entry(caller : Function, call : Call) : {Function, BlockId}?
       return if call.virtual || call.has_block? || noreturn_type?(call.type)
       name = call.method_name
       target = @module.function_by_name(name) || return
+      if owned = @classvar_init_function_handles[name]?
+        return unless target.same?(owned) && function_state(name).completed? &&
+                      @module.has_function_with_body?(name) && !@force_lower_provisional_dependencies.has_key?(name) &&
+                      call.type == TypeRef::VOID && !call.has_receiver? && call.args.empty? &&
+                      target.return_type == TypeRef::VOID && target.params.empty?
+        initial_entry = checked_classvar_first_entry(target) || return
+        return {target, initial_entry}
+      end
       # A synthesized allocator has no Def/Arena of its own. Follow its
       # current body through the checked call, including any initializer.
       if allocator = @generated_allocator_calls[{caller, call.id}]?
@@ -119878,7 +119887,7 @@ module Adamas::HIR
         rescue LoweringError
           return
         end
-        return target
+        return {target, target.entry_block}
       end
       if (initializer = @generated_allocator_layout_recipes[caller.name]?.try(&.initializer_call)) &&
          initializer.id == call.id
@@ -119889,12 +119898,31 @@ module Adamas::HIR
       definition = @function_defs[name]?
       arena = @function_def_arenas[name]?
       if definition.nil? && arena.nil? && checked_field_reader_body?(caller, call, target)
-        return target
+        return {target, target.entry_block}
       end
       return unless definition && arena && settled_force_lower_result?(name) && !noreturn_type?(target.return_type) &&
                     target.source_return_definition_id == definition.object_id.to_u64 &&
                     target.source_return_arena_key == arena_map_key(arena)
-      target
+      {target, target.entry_block}
+    end
+
+    # The once flag is set before evaluating the source initializer. Its
+    # already-set branch alone is no evidence for the first call returning.
+    private def checked_classvar_first_entry(target : Function) : BlockId?
+      entry = target.get_block(target.entry_block)
+      flag = entry.instructions.first?
+      branch = entry.terminator
+      return unless entry.instructions.size == 1 && flag.is_a?(ClassVarGet) &&
+                    flag.type == TypeRef::BOOL && flag.class_name == "__init_flags" &&
+                    flag.var_name == "#{target.name}$flag" && branch.is_a?(Branch) &&
+                    branch.condition == flag.id && branch.then_block != branch.else_block
+      initialization = target.blocks[branch.else_block]? || return
+      value = initialization.instructions[0]?
+      store = initialization.instructions[1]?
+      return unless value.is_a?(Literal) && value.type == TypeRef::BOOL && value.int_value == 1 &&
+                    store.is_a?(ClassVarSet) && store.class_name == flag.class_name &&
+                    store.var_name == flag.var_name && store.value == value.id && store.type == TypeRef::BOOL
+      branch.else_block
     end
 
     # A field reader generated directly in HIR has no source return receipt.

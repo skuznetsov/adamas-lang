@@ -18,7 +18,7 @@ class Adamas::HIR::AstToHir
   end
 
   def __test_normal_exit_target(caller : Function, call : Call) : Function?
-    normal_exit_call_target(caller, call)
+    normal_exit_call_entry(caller, call).try(&.[0])
   end
 end
 
