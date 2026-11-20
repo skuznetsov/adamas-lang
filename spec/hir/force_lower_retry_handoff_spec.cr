@@ -141,6 +141,35 @@ class Adamas::HIR::AstToHir
     @force_lower_retry_work.clear
   end
 
+  def __test_provisional_body_retry_survives_dispatch : Nil
+    owner = __test_retry_handoff_pending
+    body = "handoff_leaf"
+    dependency = "handoff_waiting"
+    replay = __test_retry_handoff_replay(body)
+    source = __test_retry_handoff_source(body)
+    replay_force_lower_callsite(body, replay, false, requires_result: false).should be_true
+    @force_lower_provisional_dependencies[body] = Set{dependency}
+    work = ForceLowerRetryRequest.new(body, [dependency], false, replay, source, true)
+    handoff = ForceLowerRetryWorkHandoff.new
+    retain_force_lower_retry_work(handoff, work)
+    owner.pending.retry_work_handoff = handoff
+
+    @force_lower_return_type_depth = 2
+    set_function_state(dependency, FunctionLoweringState::InProgress)
+    expect_raises(ExactResultPending) { run_force_lower_retry_driver(owner) }.should be(owner.pending)
+    handoff = owner.pending.retry_work_handoff.not_nil!
+    handoff.pending_requests.any? { |request| same_force_lower_work_request?(request, work) }.should be_true
+    restore_force_lower_retry_work_from_handoff(handoff)
+    @force_lower_retry_work.none? { |request| same_force_lower_work_request?(request, work) }.should be_true
+    @force_lower_retry_work.clear
+
+    clear_function_state(dependency)
+    @force_lower_return_type_depth = 1
+    run_force_lower_retry_driver(owner).should be_true
+    settled_force_lower_demand?(owner.name, false).should be_true
+    settled_force_lower_demand?(body, false).should be_true
+  end
+
   def __test_retry_handoff_link?(transplant : Bool) : Bool
     middle = "handoff_consumer"
     child_name = transplant ? "handoff_sibling" : middle
@@ -290,5 +319,9 @@ describe "exact pending retry work handoff" do
 
   it "retains an unattempted sibling when an imported request unwinds again" do
     retry_handoff_fixture.__test_unattempted_sibling_survives_second_unwind?.should be_true
+  end
+
+  it "keeps a dispatched provisional body retry until its dependency can be lowered" do
+    retry_handoff_fixture.__test_provisional_body_retry_survives_dispatch
   end
 end

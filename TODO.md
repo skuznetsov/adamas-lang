@@ -1,5 +1,18 @@
 ### Recursive source result replay
 
+- [x] Preserve dispatched provisional body work when a dependency still
+  cannot settle. The pending owns the exact replay across unwind, and the
+  attempt record prevents immediate replay at the same depth without
+  progress. The new HIR example fails on the parent because the request
+  disappears. It verifies the handoff, same-depth deferral, and settlement
+  after the active dependency unwinds. All 98 focused HIR examples pass.
+- [ ] Fresh S1-to-S2 at source seal
+  `fb3932cdad159db2a0d260adf676385a35567c11e659a87a917b167f8a12e281`
+  stops at the pending `CLI#run_check` result with installed 1.22.3 (201s)
+  and bundled 1.18.2 (203s). Neither produces S2. The installed lowering
+  trace is identical to the parent, and the bundled trace adds one guarded
+  attempt for the already settled `Process#ensure_channel`.
+
 - [x] Preserve the kind of demand when an already queued request can resume
   a new or nested source continuation. Both transitions previously asked for
   a value even when the checked call only needed a body. The two new specs

@@ -116438,10 +116438,10 @@ module Adamas::HIR
                      when ForceLowerRetryRequest
                        if source = current_request.exact_source
                          with_force_lower_exact_source(current_request.name, source) do
-                           retry_force_lower_depth_request(current_request)
+                           retry_force_lower_depth_request(current_request, handoff)
                          end
                        else
-                         retry_force_lower_depth_request(current_request)
+                         retry_force_lower_depth_request(current_request, handoff)
                        end
                      end
           if advanced
@@ -117033,7 +117033,9 @@ module Adamas::HIR
       end
     end
 
-    private def retry_force_lower_depth_request(request : ForceLowerRetryRequest) : Bool
+    private def retry_force_lower_depth_request(
+      request : ForceLowerRetryRequest, handoff : ForceLowerRetryWorkHandoff? = nil,
+    ) : Bool
       name = request.name
       refused = request.refused
       bypass_inline_yield = request.bypass_inline_yield
@@ -117073,7 +117075,12 @@ module Adamas::HIR
             settled_force_lower_result?(callee) || projected.includes?(callee)
           end
         end
-        return false unless ready
+        unless ready
+          # Dispatch removed this request from the queue. Keep its exact
+          # replay with the suspension until the blocked dependency can run.
+          retain_force_lower_retry_work(handoff, request) if handoff
+          return false
+        end
       end
 
       discharged = candidates.select do |callee|
