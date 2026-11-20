@@ -18,12 +18,20 @@ fixture="$root/regression_tests/completed_recursive_reference_result_repro.cr"
 sed '/^  private def handle_def(value : Int32)$/a\
     return if value == 1
 ' "$fixture" > "$work/nilable.cr"
+sed -e '/^  def result(value : Int32)/,/^  end$/ {
+  s/if symbol = visit(value)/if visit(value).nil?/
+  s/^      0$/      9/
+  s/symbol.value/0/
+}' -e '/^  private def handle_def(value : Int32)$/a\
+    return if value < 2
+' -e 's/^    pop_table$/    nil/' "$fixture" > "$work/nil_only.cr"
 sed 's/^  private def pop_table$/  private def pop_table : Int32/' "$fixture" > "$work/wrong_return.cr"
 sed '/^      visit(child)$/a\
       table.missing_table_method
 ' "$fixture" > "$work/missing_method.cr"
 printf '54505\n' > "$work/reference.expected"
 printf '53500\n' > "$work/nilable.expected"
+printf '53000\n' > "$work/nil_only.expected"
 
 for mode in original lazy eager; do
   case "$mode" in
@@ -31,9 +39,9 @@ for mode in original lazy eager; do
     lazy) build=("$safe" "$candidate" 60 2048 --no-prelude --no-ast-cache --no-llvm-cache) ;;
     eager) build=(env ADAMAS_EAGER_MONO=1 "$safe" "$candidate" 60 2048 --no-prelude --no-ast-cache --no-llvm-cache) ;;
   esac
-  for sample in reference nilable; do
+  for sample in reference nilable nil_only; do
     source="$fixture"
-    [[ "$sample" != nilable ]] || source="$work/nilable.cr"
+    [[ "$sample" == reference ]] || source="$work/$sample.cr"
     "${build[@]}" "$source" -o "$work/program" > "$work/build.log" 2>&1 || { cat "$work/build.log" >&2; exit 1; }
     "$safe" "$work/program" 5 512 > "$work/actual" 2> "$work/run.log" || { cat "$work/run.log" >&2; exit 1; }
     cmp "$work/$sample.expected" "$work/actual"
@@ -50,5 +58,5 @@ for mode in original lazy eager; do
     esac
     grep -Ei "$diagnostic" "$work/invalid.log" >/dev/null || { cat "$work/invalid.log" >&2; exit 1; }
   done
-  echo "$mode preserved recursive side effects and both result carriers and rejected invalid bodies"
+  echo "$mode preserved recursive side effects and all three result shapes and rejected invalid bodies"
 done

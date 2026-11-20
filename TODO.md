@@ -28973,3 +28973,20 @@ changes. No stdlib edits.
   `instance_sizeof(typeof(self))` still yields 16 on a concrete 24-byte
   subtype. The virtual receiver receipt does not participate in this
   direct inherited call.
+
+### Checked Nil returns in recursive source bodies (2026-11-20)
+
+- [x] Reuse an exact completed source result for a recursive call with a
+  singleton Nil value fact. The same Def, arena and Function freshness checks,
+  independent return evidence and unresolved body validation still apply.
+- Crystal 1.22.3 and lazy and eager Adamas match the reference, nilable and
+  Nil-only outputs, including recursive side effects. The parent cannot
+  resolve the Nil-only call. All three modes reject an incompatible return
+  annotation and an undefined call in the recursive body.
+- S1 → S2 at source seal
+  `398c411998423ec9847d212c184456dd5148d223cd82c5e1c9dd9cd577c8978a`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (201.75s) and bundled 1.18.2 (211.54s). Neither run produces S2.
+- [ ] Prove result readiness in the SymbolCollector cycle with a
+  result-dependent recursive edge. The independent-return case above
+  does not settle such an edge.

@@ -118198,7 +118198,7 @@ module Adamas::HIR
       function = @module.function_by_name(name) || return
       type = function.return_type
       facts = function.source_return_value_facts || return
-      return unless completed_recursive_reference_shape?(type, facts) &&
+      return unless completed_recursive_result_shape?(type, facts) &&
                     function.source_return_discard_type.nil? &&
                     !materialized_function_noreturn?(name, Set(String).new)
       provisional = !settled_force_lower_result?(name)
@@ -118220,8 +118220,10 @@ module Adamas::HIR
       CompletedRecursiveResult.new(type, facts.dup)
     end
 
-    private def completed_recursive_reference_shape?(type : TypeRef, facts : Array({TypeRef, Bool})) : Bool
-      return closed_reference_result_type?(type) if facts == [{type, false}]
+    private def completed_recursive_result_shape?(type : TypeRef, facts : Array({TypeRef, Bool})) : Bool
+      # A singleton Nil value has a closed representation, just like a leaf
+      # reference. The exact source and independent-return proofs still apply.
+      return type == TypeRef::NIL || closed_reference_result_type?(type) if facts == [{type, false}]
       return false unless facts.size == 2 && facts.includes?({TypeRef::NIL, false}) && facts.none?(&.[1])
       payload = facts.find { |(arm, _)| arm != TypeRef::NIL }
       return false unless payload && closed_reference_result_type?(payload[0])
