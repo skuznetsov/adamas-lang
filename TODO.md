@@ -1,5 +1,21 @@
 ### Recursive source result replay
 
+- [x] When a checked recursive path cannot prove a normal exit because an
+  annotated call still has no body, resume that exact source invocation
+  through the body-only retry queue. Its declared return type alone cannot
+  prove it returns. `pending_source_body_normal_exit_repro.sh` reproduces the
+  pending result on the parent, matches Crystal 1.22.3 in eager and lazy
+  HIR, and rejects both an invalid reachable tail and a violated return
+  annotation. The focused HIR run matches the parent (12 of 14 pass, with
+  the same two failures in `try_return_spec.cr`).
+- [ ] Fresh S1-to-S2 at source seal
+  `ef3fcd1cc76c05968a80d3a4be707e1c535259206b5a00d141ef0acd9cad6c61`
+  reaches the pending result in `CLI#run_check` on installed 1.22.3 (199s)
+  and bundled 1.18.2 (203s). Neither run produces S2. The reduced collector
+  requests `Sync::RWLock#lock_read` and its `Sync::MU#rlock` dependency,
+  then still waits on `SymbolCollector#visit`. Instance `[]` calls must also
+  retain exact argument evidence when emitting a call to a deferred body.
+
 - [x] Follow the first invocation of an owned lazy class-variable initializer
   when proving a normal exit through recursive HIR. The existing once-flag
   return is insufficient if evaluation of the source initializer never

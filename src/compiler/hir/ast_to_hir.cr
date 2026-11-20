@@ -2315,6 +2315,7 @@ module Adamas::HIR
       property source : ForceLowerExactSourceBinding?
       property active_body : ForceLowerActiveBody?
       property normal_exit_body : Function?
+      property pending_normal_exit_calls : Array(ForceLowerProvisionalCall)?
       property provisional_calls : Array(ForceLowerProvisionalCall)?
       getter name : String
       getter parent : ForceLowerReplayCapture?
@@ -7352,6 +7353,7 @@ module Adamas::HIR
     # result merely because it can be stored in the return-type cache.
     @force_lower_provisional_dependencies = {} of String => Set(String)
     @discarded_source_calls = {} of Function => Array(ForceLowerProvisionalCall)
+    @pending_normal_exit_calls = {} of Function => Array(ForceLowerProvisionalCall)
     @force_lower_publication_frames = [] of ForceLowerPublicationFrame
     # One-shot replay bindings pin a retried caller to the selected Def/arena.
     @force_lower_active_replay_captures = {} of String => ForceLowerReplayCapture
@@ -10165,6 +10167,7 @@ module Adamas::HIR
       @force_lower_discharged_edges.clear
       @force_lower_provisional_dependencies.clear
       @discarded_source_calls.clear
+      @pending_normal_exit_calls.clear
       @deferred_struct_result_uses.clear
       @force_lower_suspended_call_replay = nil
       @source_result_replay_children.clear
@@ -48533,6 +48536,13 @@ module Adamas::HIR
         copy_initializer_callback_source(raw_callback_source_binding_for(name)),
         exact_source_binding: source,
       )
+      demand_exact_source_body(name, replay, consumer)
+    end
+
+    private def demand_exact_source_body(name : String, replay : ForceLowerReplayCallsite, consumer : String?) : Nil
+      return if settled_force_lower_demand?(name, false)
+      source = replay.exact_source_binding || return
+      return unless force_lower_replay_callsite_current?(name, replay)
       # Preserve the ordinary force budget. Only an active inline-yield frame
       # needs the existing bypass and its tighter cap.
       bypass_inline_yield = @inline_yield_function_depth > 0 ||
@@ -77742,6 +77752,7 @@ module Adamas::HIR
 
     private def retire_recursive_struct_result_emissions(function : Function) : Nil
       @discarded_source_calls.delete(function)
+      @pending_normal_exit_calls.delete(function)
       @deferred_struct_result_uses.each_value do |use|
         use.retire_function_body(function)
       end
@@ -90295,6 +90306,7 @@ module Adamas::HIR
       repair_named_tuple_call_arguments
       sanitize_scalar_pointer_nil_checks
       settle_discarded_source_calls
+      @pending_normal_exit_calls.clear
       validate_recursive_struct_results
 
       if phase_stats
@@ -116260,6 +116272,9 @@ module Adamas::HIR
         end
         @force_lower_publication_frames.pop
         finish_force_lower_publication_frame(publication_frame, generation_finished)
+        if generation_finished && (calls = replay_capture.pending_normal_exit_calls) && (body = @module.function_by_name(name))
+          @pending_normal_exit_calls[body] = calls if calls.first.context.function.same?(body)
+        end
         if retired_dependencies &&
            !(generation_finished && function_state(name).completed? && @module.has_function_with_body?(name))
           (@force_lower_provisional_dependencies[name] ||= Set(String).new).concat(retired_dependencies)
@@ -119717,10 +119732,17 @@ module Adamas::HIR
       return unless observed && (capture = @force_lower_current_replay_capture) && capture.binding
       name = ctx.function.name
       producer = observed[0]
-      return unless capture.name == name && ctx.source_result_replay_parent.nil? &&
-                    @force_lower_provisional_dependencies[name]?.try(&.includes?(producer)) == true
-      proof = capture_exact_direct_call(ctx, call, observed) || return
-      (capture.provisional_calls ||= [] of ForceLowerProvisionalCall) << proof
+      return unless capture.name == name && ctx.source_result_replay_parent.nil?
+      if @force_lower_provisional_dependencies[name]?.try(&.includes?(producer)) == true
+        proof = capture_exact_direct_call(ctx, call, observed) || return
+        (capture.provisional_calls ||= [] of ForceLowerProvisionalCall) << proof
+      elsif observed[1].source_def.return_type && function_state(producer).pending? &&
+            !@module.has_function_with_body?(producer) && !noreturn_type?(call.type)
+        # An annotation lets lowering emit this call without its body. Keep
+        # the checked invocation in case a recursive path needs a real exit.
+        proof = capture_exact_direct_call(ctx, call, observed) || return
+        (capture.pending_normal_exit_calls ||= [] of ForceLowerProvisionalCall) << proof
+      end
     end
 
     private def capture_exact_direct_call(
@@ -119748,7 +119770,23 @@ module Adamas::HIR
       source = replay.exact_source_binding || return false
       return false unless ordinary_recursive_source_callsite?(name, source, replay.callsite) &&
                           force_lower_replay_callsite_current?(name, replay)
-      return false unless exact_pending_body_has_normal_exit?(name, replay)
+      missing = [] of ForceLowerProvisionalCall
+      until exact_pending_body_has_normal_exit?(name, replay, missing)
+        # Only demand a body if the checked CFG actually encountered an
+        # unfinished call and found no already-proved normal return.
+        progress = missing.any? do |obligation|
+          target = obligation.producer
+          next false unless force_lower_replay_recipe_available?(ctx.function.name) &&
+                            pending_normal_exit_call_current?(obligation)
+          if env_has?("DEBUG_FORCE_LOWER_DEPTH")
+            STDERR.puts "[FORCE_LOWER_NORMAL_EXIT_BODY] consumer=#{ctx.function.name} via=#{obligation.context.function.name} producer=#{target}"
+          end
+          demand_exact_source_body(target, obligation.replay, ctx.function.name)
+          settled_force_lower_demand?(target, false)
+        end
+        return false unless progress
+        missing.clear
+      end
       if env_has?("DEBUG_FORCE_LOWER_DEPTH")
         STDERR.puts "[FORCE_LOWER_CHECKED_DISCARD] consumer=#{ctx.function.name} producer=#{name}"
       end
@@ -119758,9 +119796,11 @@ module Adamas::HIR
     # A discarded value needs no type in its consumer. Its invocation can still
     # make the continuation unreachable. Require an independent, already typed
     # Return from this exact specialization before emitting that continuation.
-    private def exact_pending_body_has_normal_exit?(name : String, replay : ForceLowerReplayCallsite) : Bool
+    private def exact_pending_body_has_normal_exit?(
+      name : String, replay : ForceLowerReplayCallsite, missing : Array(ForceLowerProvisionalCall),
+    ) : Bool
       if capture = @force_lower_active_replay_captures[name]?
-        return force_lower_normal_exit_current?(capture, replay, active: true)
+        return force_lower_normal_exit_current?(capture, replay, missing, active: true)
       end
       @force_lower_retry_work.any? do |request|
         next false unless request.is_a?(ForceLowerSuspendedRequest)
@@ -119768,7 +119808,7 @@ module Adamas::HIR
         found = false
         while pending
           if (capture = pending.consumer_capture) && capture.name == name &&
-             force_lower_normal_exit_current?(capture, replay, active: false)
+             force_lower_normal_exit_current?(capture, replay, missing, active: false)
             found = true
             break
           end
@@ -119779,7 +119819,8 @@ module Adamas::HIR
     end
 
     private def force_lower_normal_exit_current?(
-      capture : ForceLowerReplayCapture, replay : ForceLowerReplayCallsite, *, active : Bool,
+      capture : ForceLowerReplayCapture, replay : ForceLowerReplayCallsite, missing : Array(ForceLowerProvisionalCall),
+      *, active : Bool,
     ) : Bool
       bound = capture.binding
       body = capture.normal_exit_body
@@ -119792,10 +119833,13 @@ module Adamas::HIR
       else
         return false if @module.function_by_name(capture.name) || function_state(capture.name).in_progress?
       end
-      source_checked_normal_exit?(body)
+      source_checked_normal_exit?(body, missing, capture.pending_normal_exit_calls)
     end
 
-    private def source_checked_normal_exit?(root : Function) : Bool
+    private def source_checked_normal_exit?(
+      root : Function, missing : Array(ForceLowerProvisionalCall)? = nil,
+      root_calls : Array(ForceLowerProvisionalCall)? = nil,
+    ) : Bool
       # Reachability grows only from an exact entry or a call already proved to
       # return. Each suspended program point is resumed at most once.
       work = [{root, root.entry_block, 0}]
@@ -119820,7 +119864,15 @@ module Adamas::HIR
           when ExternCall
             break if instruction.noreturn
           when Call
-            callee_entry = normal_exit_call_entry(function, instruction) || break
+            unless callee_entry = normal_exit_call_entry(function, instruction)
+              if missing && function_state(instruction.method_name).pending?
+                calls = function.same?(root) ? root_calls : @pending_normal_exit_calls[function]?
+                if obligation = calls.try(&.find { |entry| entry.call.same?(instruction) })
+                  missing << obligation
+                end
+              end
+              break
+            end
             target, target_entry = callee_entry
             unless returns.includes?(target)
               (waiting[target] ||= [] of {Function, BlockId, Int32}) << {function, block_id, index + 1}
@@ -119850,6 +119902,13 @@ module Adamas::HIR
         end
       end
       false
+    end
+
+    private def pending_normal_exit_call_current?(observed : ForceLowerProvisionalCall) : Bool
+      name = observed.producer
+      function_state(name).pending? && !@module.has_function_with_body?(name) &&
+        force_lower_replay_callsite_current?(name, observed.replay) &&
+        retained_provisional_call_current?(observed, observed.context.function)
     end
 
     # The initial setjmp returns zero. Only its protected-body edge can
@@ -157712,6 +157771,7 @@ module Adamas::HIR
       end
       ctx.emit(call)
       ctx.register_type(call.id, return_type)
+      retain_force_lower_provisional_call(ctx, call, static_call_observation)
       result_id = if exact_source_discard_result_type == TypeRef::VOID &&
                      !control_flow_dead_block?(ctx, ctx.current_block)
                     nil_value(ctx)
