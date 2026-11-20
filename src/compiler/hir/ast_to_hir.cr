@@ -67711,9 +67711,13 @@ module Adamas::HIR
       count = count_str.to_i?
       return nil unless count
       elem_type_ref = type_ref_for_name(elem_type_name)
-      # StaticArray elements follow container storage ABI:
-      # non-inline (heap-allocated) values occupy pointer-sized slots.
-      elem_size = field_storage_size(elem_type_ref, c_context)
+      # Primitive tuples in the array use their container stride. The field
+      # carrier rule would widen a small tuple to the size of a pointer.
+      elem_size = if !c_context && hir_primitive_tuple_type?(elem_type_ref)
+                    container_element_storage_size(elem_type_ref)
+                  else
+                    field_storage_size(elem_type_ref, c_context)
+                  end
       return nil if elem_size <= 0
       count * elem_size
     end
@@ -67770,10 +67774,12 @@ module Adamas::HIR
       elem_type_name = inner[0, last_comma].strip
       elem_type_ref = type_ref_for_name(elem_type_name)
       unless c_context
-        # Aggregate and empty values still follow the existing field carrier
-        # rules. Nonempty scalar arrays share the alignment of their payload.
-        return nil unless elem_type_ref.primitive? && elem_type_ref != TypeRef::NIL && elem_type_ref != TypeRef::VOID
         return nil unless inner[(last_comma + 1)..].strip.to_i?.try(&.positive?)
+        if hir_primitive_tuple_type?(elem_type_ref)
+          descriptor = @module.get_type_descriptor(elem_type_ref).not_nil!
+          return hir_tuple_storage_alignment(descriptor.type_params)
+        end
+        return nil unless elem_type_ref.primitive? && elem_type_ref != TypeRef::NIL && elem_type_ref != TypeRef::VOID
       end
       type_alignment(elem_type_ref, c_context)
     end

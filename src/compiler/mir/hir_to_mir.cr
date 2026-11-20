@@ -4412,6 +4412,9 @@ module Adamas
         if elem_type.kind.union? && elem_type.alignment > 0
           return elem_type.alignment
         end
+        if inline_primitive_tuple_type?(elem_type)
+          return elem_type.alignment
+        end
 
         pointer_word_align_u32
       end

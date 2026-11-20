@@ -29004,3 +29004,27 @@ changes. No stdlib edits.
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (222.58s) and bundled 1.18.2 (223.60s). Both producer and source identities
   are covered by the build receipts. Neither run produces S2.
+
+### StaticArray fields with inline tuple elements (2026-11-20)
+
+- [x] Compute nonempty primitive tuple array fields from the same stride
+  used by their container operations. Carry the element alignment into the
+  MIR StaticArray descriptor. The native differential test checks size,
+  adjacent fields, offsets, and readback for single-element Int32 and
+  UInt16 tuples in lazy and eager HIR. The previous S1 fails the first
+  array-size assertion.
+- An extra Crystal 1.22.3 comparison also agrees for a UInt16 enum tuple.
+  The old and new Adamas binaries still give different sizes from Crystal
+  for arrays of Symbol, Int128, nested Tuple and NamedTuple elements.
+- [ ] Preserve addressable local storage for `pointerof(array)`. A local
+  StaticArray lowered as a pointer currently exposes its pointer slot.
+  Writing through the resulting address can overwrite the slot. The
+  field-layout fixture uses the standard StaticArray buffer accessor.
+- S1 → S2 at source seal
+  `67d90fb9be0e3b1d0bca82df3fe0af3d7872366b3d617c2a5a7d578089e18e42`
+  reaches the existing pending `CLI#run_check` result on installed 1.22.3
+  (209.60s) and bundled 1.18.2 (211.72s). Neither run produces S2.
+- The scalar-array control reaches the installed-prelude
+  `IO::ARGF#read(Slice(UInt8))` virtual target error on the previous S1
+  and the candidate S1. It passes the preceding no-prelude geometry
+  checks with both compilers.
