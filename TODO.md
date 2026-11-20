@@ -28862,14 +28862,33 @@ changes. No stdlib edits.
   1.18.2 (210.16s) reaches the same pending `CLI#run_check` result as dev
   at `628e112b`. Neither run emits S2. Source seal
   `4831d215200990b738e32073b11ff7301a38cef4ca830dfec2fe205eb1c5f51b`.
+- [x] Classify builtin `String` and interned `Array(T)` as header-backed
+  references during field layout before their ClassInfo is available.
+  The regression checks a no-prelude `String?` field and its neighbor,
+  prelude `Exception` and a nullable Array, and a tagged `Int64?` control.
+  The original instance size and mixed union regressions also pass.
+- Fresh S1 → S2 at source seal
+  `2c3d2c0e12899b4a23a4c61573c8df114dcde3eaa25df00675480c0e4ec69d0e`
+  reaches the same pending `CLI#run_check` result on installed 1.22.3
+  (218.13s) and bundled 1.18.2 (215.80s), without emitting S2.
 - [ ] Keep the statically selected virtual self owner on the dispatch arm.
   With `Probe#bytes = instance_sizeof(self)`, a concrete child adds eight
   bytes, while `child.as(Probe).bytes` must use the virtual base's layout.
   The same distinction applies to a join of sibling classes. A descendant
   inheriting an override must use the override's virtual owner.
-- [ ] Reconcile field layouts with Crystal. A boxed one-byte struct field
-  yields 16 bytes (Crystal 8), and a `Nil` field reserves eight bytes in HIR
-  despite MIR omitting its load and store. The no-prelude nested nullable
-  struct reducer also shows HIR reserving 16 bytes for `String?` while MIR
-  stores it as a header-backed pointer. These need layout producer and
-  consumer agreement before their sizes can match.
+- [ ] Give a `Nil` instance field zero bytes. HIR currently charges eight
+  bytes despite MIR omitting its load and store. Crystal also accepts
+  `pointerof(@nil_field)` and typed Nil access, so check neighboring bytes.
+- [ ] Reconcile field layout with Crystal for inline values and existing
+  pointer carriers. With a UInt8 field on either side, stock Crystal
+  reports 8 bytes for a two-byte struct, a two-byte tuple or named tuple,
+  and a two-byte C struct. Adamas reports 24, 24, and 16 bytes respectively.
+  The current small-struct gate brings the first result to 16 bytes and
+  leaves the field alignment at a pointer word. The fixed-array witness
+  `UInt8[3]` reports 16 versus 12 with the same neighbors. A Proc field
+  reports 24 versus 32 because its current field carrier is one pointer.
+- [ ] Share enum width between HIR field geometry and MIR/LLVM storage.
+  With adjacent UInt8 fields, a UInt8-based enum reports 24 instead of 8,
+  and an Int32-based enum reports 24 instead of 16. The emitted UInt8
+  enum slot uses an i32 load and store, so a layout-only change would make
+  it overwrite the next field. See the enum-width item above.

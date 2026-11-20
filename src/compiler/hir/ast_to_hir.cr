@@ -67329,6 +67329,9 @@ module Adamas::HIR
         if vname == "Nil"
           next true
         end
+        # Builtin String values have runtime headers even without a loaded
+        # prelude or a ClassInfo entry.
+        next true if variant.type_ref == MIR::TypeRef::STRING
         # Known primitive value types
         case vname
         when "Bool", "Int8", "Int16", "Int32", "Int64", "Int128",
@@ -67354,15 +67357,12 @@ module Adamas::HIR
             next !base_info.is_struct
           end
         end
-        # Check HIR type descriptor by name: structs/tuples lack runtime type headers.
-        # Cannot use variant.type_ref directly — MIR and HIR have different id spaces.
-        hir_vref = @type_cache[vname]?
-        if hir_vref
-          if vdesc = @module.get_type_descriptor(hir_vref)
-            if vdesc.kind.struct? || vdesc.kind.tuple? || vdesc.kind.named_tuple?
-              next false
-            end
-          end
+        # Array(T) has a header-backed runtime representation as soon as
+        # its type is interned. Layout can precede the Array declaration or
+        # its specialization, as with Exception::CallStack in the prelude.
+        # StaticArray shares the HIR kind and has inline value storage.
+        if vdesc = @module.get_type_descriptor(mir_to_hir_type_ref(variant.type_ref))
+          next true if vdesc.kind.array? && vdesc.name.starts_with?("Array(")
         end
         # CONSERVATIVE: unknown types default to NOT all-ref (tagged union).
         # This is safe because writing 8 bytes (ptr) into a 12-byte slot never
