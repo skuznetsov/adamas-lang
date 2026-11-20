@@ -5363,7 +5363,8 @@ module Adamas
         # Grammar: sizeof(type) | sizeof(expr) | sizeof(arg1, arg2, ...)
         # Each arg may be either a type annotation (e.g., Void*, LibC::X, {Int32, Int32})
         # or a regular expression. This mirrors typeof() parsing strategy but
-        # materializes a SizeofNode.
+        # materializes a SizeofNode. The lexer gives `instance_sizeof` the same
+        # token kind; the node records which keyword was written.
         private def parse_sizeof : ExprId
           sizeof_token = current_token
           advance
@@ -5424,7 +5425,8 @@ module Adamas
           @arena.add_typed(
             SizeofNode.new(
               sizeof_token.span.cover(rparen_token.span),
-              args_b.to_a
+              args_b.to_a,
+              sizeof_token.slice == "instance_sizeof".to_slice
             )
           )
         end

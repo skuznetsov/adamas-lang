@@ -2303,8 +2303,11 @@ module Adamas
         end
 
         getter args : Array(ExprId)
+        # `instance_sizeof(T)`: the instance size of class T, not the size of
+        # its reference.
+        getter instance : Bool
 
-        def initialize(@span : Span, @args : Array(ExprId))
+        def initialize(@span : Span, @args : Array(ExprId), @instance : Bool = false)
         end
       end
 

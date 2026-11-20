@@ -98327,7 +98327,7 @@ module Adamas::HIR
       size = pointer_word_bytes_i64 # Default pointer size
       if arg = node.args.first?
         if name = stringify_type_expr(arg)
-          size = size_for_type_name(name)
+          size = node.instance ? instance_size_for_type_name(name) : size_for_type_name(name)
         end
       end
       lit = Literal.new(ctx.next_id, TypeRef::INT32, size)
@@ -98359,23 +98359,39 @@ module Adamas::HIR
       else
         # sizeof measures value storage, not the boxed carrier used by calls.
         # Reuse the layout authority that also sizes inline struct fields.
-        resolved_name = resolve_type_name_in_context(name)
-        type_ref = type_ref_for_name(resolved_name)
-        canonical_name = get_type_name_from_ref(type_ref)
-        # A sizeof-only use may precede allocation and ordinary deferred
-        # monomorphization. Complete a concrete value template before reading
-        # its layout, just as inline field layout does on demand.
-        unless @class_info.has_key?(canonical_name)
-          if @layout_mono_in_progress.add?(canonical_name)
-            begin
-              try_monomorphize_layout_candidate(canonical_name)
-            ensure
-              @layout_mono_in_progress.delete(canonical_name)
-            end
-          end
-        end
+        type_ref = sizeof_layout_type_ref(name)
         type_size(type_ref).to_i64
       end
+    end
+
+    # `instance_sizeof(T)` measures the instance storage of class T, type id
+    # header included (what its allocator reserves), not the reference that
+    # carries it. Reference#dup copies exactly this many bytes. Crystal accepts
+    # only classes here; anything else keeps the plain sizeof answer.
+    private def instance_size_for_type_name(name : String) : Int64
+      type_ref = sizeof_layout_type_ref(name)
+      info = @class_info[get_type_name_from_ref(type_ref)]?
+      return size_for_type_name(name) unless info && !info.is_struct
+      info.size.to_i64
+    end
+
+    private def sizeof_layout_type_ref(name : String) : TypeRef
+      resolved_name = resolve_type_name_in_context(name)
+      type_ref = type_ref_for_name(resolved_name)
+      canonical_name = get_type_name_from_ref(type_ref)
+      # A sizeof-only use may precede allocation and ordinary deferred
+      # monomorphization. Complete a concrete template before reading its
+      # layout, just as inline field layout does on demand.
+      unless @class_info.has_key?(canonical_name)
+        if @layout_mono_in_progress.add?(canonical_name)
+          begin
+            try_monomorphize_layout_candidate(canonical_name)
+          ensure
+            @layout_mono_in_progress.delete(canonical_name)
+          end
+        end
+      end
+      type_ref
     end
 
     # Lower top-level method definition
