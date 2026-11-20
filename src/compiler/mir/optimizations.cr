@@ -1512,7 +1512,7 @@ module Adamas::MIR
       when Load
         ptr = resolve(inst.ptr, replacements, block_id, inst_index, def_blocks, def_index, dominance_info)
         return inst if ptr == inst.ptr
-        new_inst = Load.new(inst.id, inst.type, ptr)
+        new_inst = Load.new(inst.id, inst.type, ptr, inst.alignment)
         new_inst.no_alias = inst.no_alias
         new_inst
       when Store
@@ -1521,6 +1521,7 @@ module Adamas::MIR
         return inst if ptr == inst.ptr && val == inst.value
         rewritten = Store.new(inst.id, ptr, val)
         rewritten.field_type = inst.field_type
+        rewritten.alignment = inst.alignment
         rewritten
       when GetElementPtr
         base = resolve(inst.base, replacements, block_id, inst_index, def_blocks, def_index, dominance_info)

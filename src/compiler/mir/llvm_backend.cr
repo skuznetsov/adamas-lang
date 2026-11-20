@@ -19586,7 +19586,8 @@ module Adamas::MIR
       if @inttoptr_value_ids.includes?(inst.ptr) && type != "ptr" && !type.includes?(".union") && !ptr_is_typed_pointer
         emit "#{name} = ptrtoint ptr #{ptr} to #{type}"
       else
-        emit "#{name} = load #{type}, ptr #{ptr}"
+        alignment = inst.alignment.try { |value| ", align #{value}" } || ""
+        emit "#{name} = load #{type}, ptr #{ptr}#{alignment}"
       end
       record_emitted_type(name, type)
       # Cross-block store is now handled centrally in emit_instruction
@@ -19833,7 +19834,8 @@ module Adamas::MIR
         emit "call void @__tsan_write#{tsan_size}(ptr #{ptr})"
       end
 
-      emit "store #{val_type_str} #{val}, ptr #{ptr}"
+      alignment = inst.alignment.try { |value| ", align #{value}" } || ""
+      emit "store #{val_type_str} #{val}, ptr #{ptr}#{alignment}"
     end
 
     private def emit_memcopy(inst : MemCopy)

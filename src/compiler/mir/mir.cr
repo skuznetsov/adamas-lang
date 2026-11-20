@@ -1137,8 +1137,11 @@ module Adamas::MIR
   class Load < Value
     getter ptr : ValueId
     property no_alias : Bool = false
+    # Optional LLVM byte alignment for field addresses whose owner has a
+    # byte-packed C layout. Nil preserves the existing natural-alignment path.
+    property alignment : UInt32?
 
-    def initialize(id : ValueId, type : TypeRef, @ptr : ValueId)
+    def initialize(id : ValueId, type : TypeRef, @ptr : ValueId, @alignment : UInt32? = nil)
       super(id, type)
     end
 
@@ -1160,6 +1163,8 @@ module Adamas::MIR
     # all-ref union (ptr) is stored into a wider non-all-ref union (struct),
     # so it can construct the proper tagged union struct.
     property field_type : TypeRef?
+    # Optional LLVM byte alignment for a scalar field in a packed C aggregate.
+    property alignment : UInt32?
 
     def initialize(id : ValueId, @ptr : ValueId, @value : ValueId)
       super(id, TypeRef::VOID)
@@ -2888,8 +2893,8 @@ module Adamas::MIR
       emit(ChannelClose.new(@function.next_value_id, channel_ptr))
     end
 
-    def load(ptr : ValueId, type : TypeRef) : ValueId
-      emit(Load.new(@function.next_value_id, type, ptr))
+    def load(ptr : ValueId, type : TypeRef, alignment : UInt32? = nil) : ValueId
+      emit(Load.new(@function.next_value_id, type, ptr, alignment))
     end
 
     def store(ptr : ValueId, value : ValueId) : ValueId

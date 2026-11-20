@@ -5351,6 +5351,7 @@ module Adamas
         when Frontend::EnumNode
           top_level_type_names.add(String.new(node.name))
           enum_nodes << {node, arena}
+          @active_source_order_roots.try &.push({expr_id, arena})
           ordered_type_nodes << {Frontend::NodeKind::Enum, enum_nodes.size - 1} if ordered_type_nodes
           pending_annotations.clear
         when Frontend::ConstantNode
@@ -5364,6 +5365,7 @@ module Adamas
         when Frontend::AliasNode
           top_level_type_names.add(String.new(node.name))
           alias_nodes << {node, arena}
+          @active_source_order_roots.try &.push({expr_id, arena})
           ordered_type_nodes << {Frontend::NodeKind::Alias, alias_nodes.size - 1} if ordered_type_nodes
           pending_annotations.clear
         when Frontend::LibNode
@@ -5374,6 +5376,7 @@ module Adamas
         when Frontend::AnnotationNode
           pending_annotations << node
         when Frontend::AnnotationDefNode
+          @active_source_order_roots.try &.push({expr_id, arena})
           pending_annotations.clear
         when Frontend::RequireNode
           # Skip - already processed

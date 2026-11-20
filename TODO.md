@@ -29044,3 +29044,20 @@ changes. No stdlib edits.
   `a0d690ecd414729c25936650487f6a3a64154f584b8eac86b3c36259e47b1434`
   reaches the existing pending `CLI#run_check` result on installed 1.22.3
   (201.62s) and bundled 1.18.2 (211.78s). Neither run produces S2.
+
+### Packed C aggregate fields (2026-11-20)
+
+- [x] Resolve the built-in `Packed` annotation at its source position before
+  computing C struct layout. Preserve natural geometry for a custom annotation
+  and for a nested unpacked struct. Carry byte alignment through MIR loads,
+  stores, and operand rewriting when a C aggregate address may alias a
+  packed parent.
+- Crystal 1.22.3 and Adamas agree on size, adjacent fields, layout aliases,
+  and packed reads and writes. The test covers inherited, included, private,
+  and generic annotation owners and rejects shadowing non-annotations.
+  Eager native execution passes. The previous S1 fails the LLVM alignment
+  check for direct, rebound, and argument field access.
+- S1 → S2 at source seal
+  `aec0fab900d0f897fe548be64d2e8a2d42df452fbe66a84f6158f5cc75484093`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (212.58s) and bundled 1.18.2 (207.16s). Neither run emits S2.

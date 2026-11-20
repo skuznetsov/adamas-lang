@@ -1104,7 +1104,8 @@ module Adamas::HIR
     arena : Adamas::Compiler::Frontend::ArenaLike,
     is_struct : Bool,
     is_union : Bool,
-    is_generic : Bool
+    is_generic : Bool,
+    resolved_parent : String? = nil
 
   # Macro parameter metadata (internal/external names + prefix).
   record MacroParamInfo, name : String, external_name : String? = nil, prefix : String = ""
@@ -1835,6 +1836,20 @@ module Adamas::HIR
       bindings : Hash(String, String),
       namespace_override : String?,
       source_order : Array(Int32)
+
+    # Source-only class header facts used by early annotation lookup. Lib type
+    # registration can resolve annotations before ordinary class registration
+    # has populated the hierarchy, so retain the first declaration's parent and
+    # lexical namespace alongside its source position. These facts do not
+    # authorize class inheritance; concrete registration still performs the
+    # normal superclass checks.
+    private record SourceClassDeclaration,
+      parent_name : String?,
+      lexical_owner : String,
+      source_order : Array(Int32),
+      is_struct : Bool,
+      is_abstract : Bool,
+      is_union : Bool
 
     private class IncludedForallVirtualBodyProvenance
       getter function : Adamas::HIR::Function
@@ -3591,6 +3606,10 @@ module Adamas::HIR
     @module_class_vars : Hash(String, Array(ClassVarInfo))
     # Track lib struct/union types for field access lowering.
     @lib_structs : Set(String)
+    # Exact lib structs declared with the `@[Packed]` annotation.
+    # This is consumed only by C aggregate geometry; ordinary Crystal structs,
+    # unions, and unrelated annotations retain their existing layout rules.
+    @packed_lib_structs : Set(String)
     # Declared parameter type spellings of lib funs, keyed by {lib, fun} and
     # recorded in the lib :types phase. Extern signatures are resolved only
     # after classes are registered, but class layout already needs the
@@ -3863,6 +3882,10 @@ module Adamas::HIR
     @source_declaration_origin : Array(Int32)? = nil
     @declaration_macro_namespace_orders = {} of String => Array(Int32)
     @declaration_macro_constant_sources = {} of String => Tuple(ExprId, Adamas::Compiler::Frontend::ArenaLike, Array(Int32))
+    @source_annotation_orders = {} of String => Array(Int32)
+    @source_annotation_aliases = {} of String => Tuple(String, String, Array(Int32))
+    @source_class_declarations = {} of String => SourceClassDeclaration
+    @source_enum_orders = {} of String => Array(Int32)
     @bound_allocator_targets = {} of Tuple(String, Adamas::Compiler::Frontend::DefNode, Adamas::Compiler::Frontend::ArenaLike) => String
     @allocator_init_name_cache : Hash(String, String) = {} of String => String
     @allocator_init_mangled_prefix_cache : Hash(String, String) = {} of String => String
@@ -9655,6 +9678,7 @@ module Adamas::HIR
       @module_class_vars = {} of String => Array(ClassVarInfo)
       @class_var_infer_stack = Set(String).new
       @lib_structs = Set(String).new
+      @packed_lib_structs = Set(String).new
       @lib_fun_declared_params = {} of {String, String} => Array(String)
       @init_params = {} of String => Array({String, TypeRef})
       @current_class = nil
@@ -10131,6 +10155,10 @@ module Adamas::HIR
       @source_declaration_origin = nil
       @declaration_macro_namespace_orders.clear
       @declaration_macro_constant_sources.clear
+      @source_annotation_orders.clear
+      @source_annotation_aliases.clear
+      @source_class_declarations.clear
+      @source_enum_orders.clear
       @bound_allocator_targets = {} of Tuple(String, Adamas::Compiler::Frontend::DefNode, Adamas::Compiler::Frontend::ArenaLike) => String
       @allocator_init_name_cache = {} of String => String
       @allocator_init_mangled_prefix_cache = {} of String => String
@@ -17901,7 +17929,7 @@ module Adamas::HIR
                 ivar_type_name = collect_path_string(next_member)
                 ivar_type = annotation_type_ref(ivar_type_name, class_name)
                 unless ivars.any? { |iv| iv.name == ivar_name }
-                  offset = align_offset(offset_ref.value, type_alignment(ivar_type))
+                  offset = align_offset(offset_ref.value, type_alignment(ivar_type, false, class_name))
                   ivars << IVarInfo.new(ivar_name, ivar_type, offset)
                   offset_ref.value = offset + class_ivar_storage_size_for_owner(ivar_type, class_name)
                 end
@@ -17967,7 +17995,7 @@ module Adamas::HIR
           end
 
           unless ivars.any? { |iv| iv.name == ivar_name }
-            offset = align_offset(offset_ref.value, type_alignment(ivar_type))
+            offset = align_offset(offset_ref.value, type_alignment(ivar_type, false, class_name))
             ivars << IVarInfo.new(ivar_name, ivar_type, offset,
               default_source: capture_ivar_default_source(decl_default_expr_id, decl_default_arena, class_name))
             offset_ref.value = offset + class_ivar_storage_size_for_owner(ivar_type, class_name)
@@ -18016,7 +18044,7 @@ module Adamas::HIR
           end
 
           unless ivars.any? { |iv| iv.name == ivar_name }
-            offset = align_offset(offset_ref.value, type_alignment(ivar_type))
+            offset = align_offset(offset_ref.value, type_alignment(ivar_type, false, class_name))
             ivars << IVarInfo.new(ivar_name, ivar_type, offset,
               default_source: capture_ivar_default_source(typed_default_expr_id, typed_default_arena, class_name))
             offset_ref.value = offset + class_ivar_storage_size_for_owner(ivar_type, class_name)
@@ -18788,18 +18816,19 @@ module Adamas::HIR
                         false
                       end
       prefer_source_reparse = sizeof(Slice(UInt8)) <= 8
+      source_order = source_declaration_order_for(node, @arena)
 
       if body = node.body
         unless !force_reparse && !prefer_source_reparse && body_ids_match_arena?(@arena, body)
           if with_reparsed_lib_from_source(node) { |reparsed_node|
-               register_lib_body(reparsed_node, lib_name, debug_lib_member, phase)
+               register_lib_body(reparsed_node, lib_name, source_order, debug_lib_member, phase)
              }
             return
           end
         end
       end
 
-      register_lib_body(node, lib_name, debug_lib_member, phase)
+      register_lib_body(node, lib_name, source_order, debug_lib_member, phase)
     end
 
     # A lib declared in a class or module body is the nested type
@@ -18816,6 +18845,7 @@ module Adamas::HIR
     private def register_lib_body(
       node : Adamas::Compiler::Frontend::LibNode,
       lib_name : String,
+      source_order : Array(Int32),
       debug_lib_member : Bool,
       phase : Symbol = :all,
     ) : Nil
@@ -18828,6 +18858,7 @@ module Adamas::HIR
             body.each_with_index do |expr_id, i|
               next if expr_id.null_ptr? || expr_id.invalid?
               body_node = @arena[expr_id]
+              record_packed_lib_struct_annotation(body, i, body_node, lib_name, source_order)
               if debug_lib_member
                 STDERR.puts "[LIB_MEMBER] lib=#{lib_name} pass=types idx=#{i + 1}/#{body.size} kind=#{body_node.class.name.split("::").last} node_kind=#{Adamas::Compiler::Frontend.node_kind(body_node)} is_alias=#{body_node.is_a?(Adamas::Compiler::Frontend::AliasNode) ? 1 : 0} detail=#{debug_lib_member_label(body_node)}"
               end
@@ -18847,6 +18878,186 @@ module Adamas::HIR
           end
         end
       end
+    end
+
+    # Annotations are standalone siblings. Resolve their source binding before
+    # computing a non-union C struct's layout. Reparsed bodies retain the
+    # original lib declaration order supplied by the caller.
+    private def record_packed_lib_struct_annotation(
+      body : Array(ExprId),
+      index : Int32,
+      node : AstNode,
+      lib_name : String,
+      source_order : Array(Int32),
+    ) : Nil
+      return unless node.is_a?(Adamas::Compiler::Frontend::ClassNode)
+      return unless node.is_struct == true && node.is_union != true
+
+      struct_name = class_name_from_node(node) || ""
+      return if struct_name.empty?
+      full_name = "#{lib_name}::#{struct_name}"
+      before = @declaration_macro_namespace_orders[full_name]? || source_order
+      if lib_body_has_packed_annotation?(body, index, lib_name, before)
+        @packed_lib_structs.add(full_name)
+      end
+    end
+
+    private def lib_body_has_packed_annotation?(
+      body : Array(ExprId), index : Int32, lib_name : String, source_order : Array(Int32),
+    ) : Bool
+      packed = false
+      annotation_index = index - 1
+      while annotation_index >= 0
+        previous_id = body.unsafe_fetch(annotation_index)
+        break if previous_id.null_ptr? || previous_id.invalid?
+        previous = @arena[previous_id]
+        break unless previous.is_a?(Adamas::Compiler::Frontend::AnnotationNode)
+        packed = true if builtin_packed_annotation?(previous, lib_name, source_order)
+        annotation_index -= 1
+      end
+      packed
+    end
+
+    private def builtin_packed_annotation?(
+      node : Adamas::Compiler::Frontend::AnnotationNode, owner : String, before : Array(Int32),
+    ) : Bool
+      name_node = @arena[node.name]
+      name = if name_node.is_a?(Adamas::Compiler::Frontend::PathNode)
+               collect_path_string(name_node)
+             else
+               annotation_full_name_in_arena(node.name, @arena)
+             end
+      binding = source_annotation_path(name, owner, before, Set(String).new)
+      return true if binding == "Packed"
+
+      # Report a shadowing non-annotation for the built-in name. Other
+      # annotation semantics are independent of C struct packing.
+      if name == "Packed" || name.ends_with?("::Packed")
+        raise LoweringError.new("undefined constant #{name}", node) unless binding
+        if order = @source_annotation_orders[binding]?
+          return false if source_declaration_order_after?(before, order)
+        end
+        if source_annotation_binding_visible?(binding, before)
+          raise LoweringError.new("#{name} is not an annotation", node)
+        end
+      end
+      false
+    end
+
+    private def source_annotation_path(
+      name : String, owner : String, before : Array(Int32), aliases : Set(String),
+      allow_generic_application : Bool = false,
+    ) : String?
+      if allow_generic_application
+        name = split_generic_base_and_args(name).try(&.base) || name
+      end
+      absolute = name.starts_with?("::")
+      parts = (absolute ? strip_absolute_name_prefix(name) : name).split("::")
+      head = parts.first? || return nil
+      scope = absolute ? "" : owner
+      lookup_self = !absolute
+      binding = nil
+      while !scope.empty?
+        binding = source_annotation_member(scope, head, before, Set(String).new, lookup_self)
+        break if binding
+        lookup_self = false
+        parent = scope.rindex("::")
+        break unless parent
+        scope = scope.byte_slice(0, parent)
+      end
+      binding ||= head if source_annotation_binding_visible?(head, before)
+      return nil unless binding
+      parts.each_with_index do |part, index|
+        next if index == 0
+        namespace = source_annotation_alias_target(binding, before, aliases, allow_generic_application) || return nil
+        binding = source_annotation_member(namespace, part, before, Set(String).new) || return nil
+      end
+      source_annotation_alias_target(binding, before, aliases, allow_generic_application)
+    end
+
+    private def source_annotation_alias_target(
+      binding : String, before : Array(Int32), aliases : Set(String),
+      allow_generic_application : Bool = false,
+    ) : String?
+      entry = @source_annotation_aliases[binding]? || return binding
+      target, declaration_owner, order = entry
+      return binding unless source_declaration_order_after?(before, order)
+      return nil unless aliases.add?(binding)
+      begin
+        source_annotation_path(target, declaration_owner, before, aliases, allow_generic_application)
+      ensure
+        aliases.delete(binding)
+      end
+    end
+
+    private def source_annotation_member(
+      owner : String, name : String, before : Array(Int32), visited : Set(String),
+      lookup_self : Bool = false,
+    ) : String?
+      owner = strip_generics_simple(owner)
+      return nil unless visited.add?(owner)
+      binding = "#{owner}::#{name}"
+      return binding if source_annotation_binding_visible?(binding, before)
+      return owner if lookup_self && (owner == name || owner.ends_with?("::#{name}"))
+
+      constant_lookup_included_modules(owner, before).try &.reverse_each do |included|
+        if match = source_annotation_member(included, name, before, visited)
+          return match
+        end
+      end
+      if parent = source_annotation_parent(owner, before)
+        return source_annotation_member(parent, name, before, visited)
+      end
+      nil
+    end
+
+    private def source_annotation_parent(owner : String, before : Array(Int32)) : String?
+      if parent = parent_name_for_hierarchy_lookup(owner)
+        return parent
+      end
+      @active_class_declaration_frames.reverse_each do |frame|
+        next unless strip_generics_simple(frame.owner_name) == owner
+        if parent = frame.resolved_parent
+          return parent
+        end
+        return nil unless frame.is_generic
+        spelling = frame.node.super_name.try { |name| safe_slice_to_string(name) } || return nil
+        return with_arena(frame.arena) do
+          parent = resolve_explicit_superclass_name(spelling, owner, frame.node)
+          resolve_registered_superclass_alias(parent)
+        end
+      end
+
+      # Lib types are registered before ordinary classes. During that pass the
+      # class graph is still empty, but the ordered source index already owns
+      # the first class header and its superclass spelling. Resolve that
+      # spelling at the class declaration's source position; using the later
+      # annotation position could incorrectly admit a forward superclass.
+      declaration = @source_class_declarations[owner]? || return nil
+      return nil if declaration.is_union
+      spelling = declaration.parent_name || return nil
+      parent = source_annotation_path(
+        spelling,
+        declaration.lexical_owner,
+        declaration.source_order,
+        Set(String).new,
+        true,
+      ) || return nil
+      parent_base = strip_generics_simple(parent)
+      parent_declaration = @source_class_declarations[parent_base]? || return nil
+      return nil unless source_declaration_order_after?(declaration.source_order, parent_declaration.source_order)
+      return nil if parent_declaration.is_union
+      return nil if declaration.is_struct != parent_declaration.is_struct
+      return nil if declaration.is_struct && !parent_declaration.is_abstract
+      parent
+    end
+
+    private def source_annotation_binding_visible?(name : String, before : Array(Int32)) : Bool
+      return true if name == "Packed"
+      order = @source_annotation_orders[name]? || @source_annotation_aliases[name]?.try(&.[2]) ||
+              @declaration_macro_namespace_orders[name]? || @source_enum_orders[name]? ||
+              @declaration_macro_constant_sources[name]?.try(&.[2])
+      order ? source_declaration_order_after?(before, order) : false
     end
 
     private def debug_lib_member_label(node : AstNode) : String
@@ -27631,7 +27842,7 @@ module Adamas::HIR
             default_arena = @arena
           end
         end
-        offset = align_offset(offset, type_alignment(ivar_type))
+        offset = align_offset(offset, type_alignment(ivar_type, false, class_name))
         ivars << IVarInfo.new(ivar_name, ivar_type, offset,
           default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name))
         offset += class_ivar_storage_size_for_owner(ivar_type, class_name)
@@ -28921,7 +29132,7 @@ module Adamas::HIR
                       else
                         canonical_ivar_storage_type_ref(ivar.type, @current_class, ivar.name)
                       end
-          offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+          offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
           new_ivars << IVarInfo.new(
             ivar.name,
             ivar_type,
@@ -28933,7 +29144,7 @@ module Adamas::HIR
         ivar_idx += 1
       end
 
-      max_align = max_ivar_alignment(new_ivars, is_c_struct, is_struct)
+      max_align = max_ivar_alignment(new_ivars, is_c_struct, is_struct, class_name)
       offset = align_offset(offset, max_align)
 
       ivars.clear
@@ -29829,7 +30040,7 @@ module Adamas::HIR
                           default_arena = @arena
                         end
                       end
-                      offset = align_offset(offset, type_alignment(ivar_type))
+                      offset = align_offset(offset, type_alignment(ivar_type, false, class_name))
                       ivars << IVarInfo.new(ivar_name, ivar_type, offset,
                         default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name))
                       offset += class_ivar_storage_size_for_owner(ivar_type, class_name)
@@ -29854,7 +30065,7 @@ module Adamas::HIR
                         # (same as class body handler at line 12583)
                         default_expr = member.value
                         needs_expr = !is_trivial_default(value_node)
-                        offset = align_offset(offset, type_alignment(inferred))
+                        offset = align_offset(offset, type_alignment(inferred, false, class_name))
                         ivars << IVarInfo.new(ivar_name, inferred, offset,
                           default_source: capture_ivar_default_source(needs_expr ? default_expr : nil, needs_expr ? @arena : nil, class_name))
                         offset += class_ivar_storage_size_for_owner(inferred, class_name)
@@ -44079,7 +44290,7 @@ module Adamas::HIR
           end
         end
       else
-        offset_ref.value = align_offset(offset_ref.value, type_alignment(ivar_type, is_c_struct))
+        offset_ref.value = align_offset(offset_ref.value, type_alignment(ivar_type, is_c_struct, class_name))
         ivars << IVarInfo.new(
           ivar_name,
           ivar_type,
@@ -44131,7 +44342,7 @@ module Adamas::HIR
         return offset
       end
 
-      aligned_offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+      aligned_offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
       ivars << IVarInfo.new(
         ivar_name,
         ivar_type,
@@ -44358,6 +44569,12 @@ module Adamas::HIR
       end
       if parent_name.nil?
         parent_name = builtin_parent_for(class_name, is_struct)
+      end
+      if parent_name && (frame = @active_class_declaration_frames.last?) &&
+         frame.owner_name == class_name && frame.node.same?(node) && frame.arena.same?(@arena)
+        # Nested declarations are registered before the enclosing class layout
+        # and hierarchy. They can already use its validated superclass.
+        @active_class_declaration_frames[-1] = frame.copy_with(resolved_parent: parent_name)
       end
 
       type_kind = is_struct ? TypeKind::Struct : TypeKind::Class
@@ -44753,7 +44970,7 @@ module Adamas::HIR
                   STDERR.puts "[TYPEDECL_IVAR] class=#{class_name} ivar=#{ivar_name} type=#{(safe_slice_to_string(member.declared_type) || "")} has_value=#{has_val} already_exists=#{ivars.any? { |iv| iv.name == ivar_name }}"
                 end
                 unless ivars.any? { |iv| iv.name == ivar_name }
-                  offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+                  offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
                   ivars << IVarInfo.new(ivar_name, ivar_type, offset)
                   offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
                 end
@@ -45766,7 +45983,7 @@ module Adamas::HIR
                 if type_name
                   ivar_type = annotation_type_ref(type_name, class_name)
                   if ivar_type != TypeRef::VOID
-                    offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+                    offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
                     ivars << IVarInfo.new(ivar_name, ivar_type, offset)
                     offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
                   end
@@ -45796,7 +46013,7 @@ module Adamas::HIR
                   next if ivars.any? { |iv| iv.name == ivar_name }
                   ivar_type = annotation_type_ref(entry_type, class_name)
                   next if ivar_type == TypeRef::VOID
-                  offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+                  offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
                   ivars << IVarInfo.new(ivar_name, ivar_type, offset)
                   offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
                 end
@@ -45821,7 +46038,7 @@ module Adamas::HIR
                 if env_get("DEBUG_IVAR_REG")
                   STDERR.puts "[IVAR_REG] #{class_name}##{ivar_name} discovered from method body type=#{ivar_type.id}"
                 end
-                offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+                offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
                 ivars << IVarInfo.new(ivar_name, ivar_type, offset)
                 offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
               end
@@ -45846,7 +46063,7 @@ module Adamas::HIR
               ivars[index] = IVarInfo.new(name, slot_type, existing.offset, existing.default_source)
             else
               slot_type = union_type_for_values(TypeRef::NIL, value_type)
-              offset = align_offset(offset, type_alignment(slot_type, is_c_struct))
+              offset = align_offset(offset, type_alignment(slot_type, is_c_struct, class_name))
               ivars << IVarInfo.new(name, slot_type, offset)
               offset += class_ivar_storage_size(slot_type, class_name, is_struct, is_c_struct)
             end
@@ -45881,10 +46098,10 @@ module Adamas::HIR
       max_align = 0
       if !ivars.empty?
         if trace_concrete_phase
-          ivar_aligns = ivars.map { |iv| "#{iv.name}:#{type_alignment(iv.type, is_c_struct)}" }.join(", ")
+          ivar_aligns = ivars.map { |iv| "#{iv.name}:#{type_alignment(iv.type, is_c_struct, class_name)}" }.join(", ")
           STDERR.puts "[REG_CONCRETE_PHASE] class=#{class_name} phase=before_align ivars=[#{ivar_aligns}]"
         end
-        max_align = max_ivar_alignment(ivars, is_c_struct, is_struct)
+        max_align = max_ivar_alignment(ivars, is_c_struct, is_struct, class_name)
         offset = align_offset(offset, max_align)
       end
       STDERR.puts "[REG_CONCRETE_PHASE] class=#{class_name} phase=after_align ivars=#{ivars.size} offset=#{offset}" if trace_concrete_phase
@@ -46587,7 +46804,7 @@ module Adamas::HIR
                 STDERR.puts "[ALIGN_IVAR] iter=#{iteration} class=#{class_name} ivar=#{ivar.name} type_id=#{ivar_type.id} primitive_or_unknown"
               end
             end
-            offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+            offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
             new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
               default_source: ivar.default_source)
             offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct)
@@ -46595,7 +46812,7 @@ module Adamas::HIR
           end
           layout_owner_context_restore(saved_ctx)
           # Align total size to max field alignment
-          max_align = max_ivar_alignment(new_ivars, is_c_struct, info.is_struct)
+          max_align = max_ivar_alignment(new_ivars, is_c_struct, info.is_struct, class_name)
           offset = align_offset(offset, max_align)
 
           # Check if anything changed
@@ -46679,14 +46896,14 @@ module Adamas::HIR
         ivar = source_ivars[ivar_idx]
         @layout_ivar_context = ivar.name
         ivar_type = authoritative_ivar_storage_type_ref(ivar, class_name)
-        offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
+        offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
         new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
           default_source: ivar.default_source)
         offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct)
         ivar_idx += 1
       end
       layout_owner_context_restore(saved_ctx)
-      max_align = max_ivar_alignment(new_ivars, is_c_struct, info.is_struct)
+      max_align = max_ivar_alignment(new_ivars, is_c_struct, info.is_struct, class_name)
       offset = align_offset(offset, max_align)
       new_info = ClassInfo.new(info.name, info.type_ref, new_ivars, info.class_vars,
         offset, info.is_struct, info.parent_name, c_alignment: registered_c_struct ? max_align : 0)
@@ -67723,7 +67940,15 @@ module Adamas::HIR
     end
 
     # Get natural alignment for a type (matches LLVM ABI alignment rules)
-    private def type_alignment(type : TypeRef, c_context : Bool = false) : Int32
+    private def type_alignment(
+      type : TypeRef,
+      c_context : Bool = false,
+      packed_owner_name : String? = nil,
+    ) : Int32
+      # A packed C struct lowers every direct member at byte alignment,
+      # independently of the member's natural scalar or aggregate alignment.
+      return 1 if packed_owner_name && @packed_lib_structs.includes?(packed_owner_name)
+
       case type
       when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8
         1
@@ -68043,12 +68268,19 @@ module Adamas::HIR
       max_align
     end
 
-    private def max_ivar_alignment(ivars : Array(IVarInfo), is_c_struct : Bool, is_struct : Bool = true) : Int32
+    private def max_ivar_alignment(
+      ivars : Array(IVarInfo),
+      is_c_struct : Bool,
+      is_struct : Bool = true,
+      packed_owner_name : String? = nil,
+    ) : Int32
+      return 1 if packed_owner_name && @packed_lib_structs.includes?(packed_owner_name)
+
       # Every reference instance starts with an aligned Int32 type ID.
       current_max = is_struct ? 0 : 4
       idx = 0
       while idx < ivars.size
-        align = type_alignment(ivars[idx].type, is_c_struct)
+        align = type_alignment(ivars[idx].type, is_c_struct, packed_owner_name)
         current_max = align if align > current_max
         idx += 1
       end
@@ -68097,14 +68329,14 @@ module Adamas::HIR
           offsets_changed = false
           while ivar_idx < source_ivars.size
             ivar = source_ivars[ivar_idx]
-            offset = align_offset(offset, type_alignment(ivar.type, true))
+            offset = align_offset(offset, type_alignment(ivar.type, true, struct_name))
             offsets_changed ||= offset != ivar.offset
             new_ivars << IVarInfo.new(ivar.name, ivar.type, offset, ivar.default_source)
             offset += field_storage_size(ivar.type, true)
             ivar_idx += 1
           end
 
-          max_align = max_ivar_alignment(new_ivars, true)
+          max_align = max_ivar_alignment(new_ivars, true, true, struct_name)
           offset = align_offset(offset, max_align)
 
           if offsets_changed || offset != info.size || max_align != info.c_alignment
@@ -94786,11 +95018,13 @@ module Adamas::HIR
       # lib LibC ... end - C library bindings
       # Process the body to register external functions
       lib_name = (safe_slice_to_string(node.name) || "")
+      source_order = source_declaration_order_for(node, @arena)
 
       if body = node.body
         # Pass 1: process annotations and register lib-local types before externs.
-        body.each do |expr_id|
+        body.each_with_index do |expr_id, i|
           body_node = @arena[expr_id]
+          record_packed_lib_struct_annotation(body, i, body_node, lib_name, source_order)
           case body_node
           when Adamas::Compiler::Frontend::AnnotationNode
             # Process annotations within lib (e.g., @[Link])
@@ -141920,7 +142154,22 @@ module Adamas::HIR
       case node
       when Adamas::Compiler::Frontend::DefNode
         @source_declaration_order[source_declaration_key(node, arena)] = order
-      when Adamas::Compiler::Frontend::ClassNode, Adamas::Compiler::Frontend::ModuleNode, Adamas::Compiler::Frontend::LibNode
+      when Adamas::Compiler::Frontend::ClassNode
+        node.body.try { |body| children.concat(body) }
+        if constant_owner && (name = safe_slice_to_string(node.name)) && !name.empty?
+          absolute = node.absolute
+          child_constant_owner = constant_full_name(absolute ? nil : constant_owner, name)
+          @declaration_macro_namespace_orders[child_constant_owner] ||= order
+          @source_class_declarations[child_constant_owner] ||= SourceClassDeclaration.new(
+            node.super_name.try { |parent| safe_slice_to_string(parent) },
+            absolute ? "" : constant_owner,
+            order,
+            node.is_struct == true,
+            node.is_abstract == true,
+            node.is_union == true,
+          )
+        end
+      when Adamas::Compiler::Frontend::ModuleNode, Adamas::Compiler::Frontend::LibNode
         node.body.try { |body| children.concat(body) }
         if constant_owner && (name = safe_slice_to_string(node.name)) && !name.empty?
           absolute = !node.is_a?(Adamas::Compiler::Frontend::LibNode) && node.absolute
@@ -141939,6 +142188,20 @@ module Adamas::HIR
         node.else_body.try { |body| children << body }
       when Adamas::Compiler::Frontend::MacroForNode
         children << node.body
+      when Adamas::Compiler::Frontend::AnnotationDefNode
+        if constant_owner && (name = safe_slice_to_string(node.name))
+          @source_annotation_orders[constant_full_name(constant_owner, name)] ||= order
+        end
+      when Adamas::Compiler::Frontend::AliasNode
+        if constant_owner && (name = safe_slice_to_string(node.name)) && (target = safe_slice_to_string(node.value))
+          full_name = qualified_source_declaration_name(constant_owner, name, publish_namespaces: false)
+          @source_annotation_aliases[full_name] ||= {target.strip, constant_owner, order}
+        end
+      when Adamas::Compiler::Frontend::EnumNode
+        if constant_owner && (name = safe_slice_to_string(node.name))
+          full_name = qualified_source_declaration_name(constant_owner, name, publish_namespaces: false)
+          @source_enum_orders[full_name] ||= order
+        end
       when Adamas::Compiler::Frontend::ConstantNode
         name = constant_name_from_node(node, arena)
         record_macro_constant_declaration_order(name, node.value, arena, order, constant_owner)
@@ -157282,7 +157545,7 @@ module Adamas::HIR
               ivar_offset = existing.offset
             elsif value_type != TypeRef::VOID
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
-              new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct))
+              new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name))
               ivars << IVarInfo.new(name, value_type, new_offset)
               new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
               discovered_info = ClassInfo.new(
@@ -158892,7 +159155,7 @@ module Adamas::HIR
               ivar_offset = existing.offset
             elsif value_type != TypeRef::VOID
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
-              new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct))
+              new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name))
               ivars << IVarInfo.new(name, value_type, new_offset)
               new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
               discovered_info = ClassInfo.new(

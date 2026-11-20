@@ -6243,7 +6243,8 @@ module Adamas
             end
           end
 
-          loaded = builder.load(field_ptr, actual_load_type)
+          load_alignment = byte_aligned_lib_struct_owner?(obj_mir_type) ? 1_u32 : nil
+          loaded = builder.load(field_ptr, actual_load_type, load_alignment)
           if Adamas::LayoutProbe.enabled?
             storage = if hir_type_is_struct?(field_hir_type)
                         "PointerCarrier"
@@ -6443,6 +6444,7 @@ module Adamas
         # non-all-ref union field.
         store_inst = MIR::Store.new(builder.next_id, field_ptr, value)
         store_inst.field_type = actual_field_type
+        store_inst.alignment = 1_u32 if byte_aligned_lib_struct_owner?(obj_mir_type)
 
         builder.emit(store_inst)
         value
@@ -6622,6 +6624,17 @@ module Adamas
         return false unless desc.kind == HIR::TypeKind::Struct
         lib_set = @hir_module.lib_structs
         lib_set.includes?(desc.name) || lib_set.any? { |ls| ls.ends_with?("::#{desc.name}") || desc.name.ends_with?("::#{ls.split("::").last}") }
+      end
+
+      # C aggregate values use an opaque pointer carrier internally. After a
+      # copy, branch merge, or call, the receiver address may still alias a
+      # packed parent, so its natural declaration alignment is not guaranteed.
+      # Exact MIR ownership keeps this conservative rule away from Crystal
+      # structs and unrelated nominal types.
+      private def byte_aligned_lib_struct_owner?(type_ref : TypeRef?) : Bool
+        return false unless type_ref
+        type = @mir_module.type_registry.get(type_ref)
+        !!(type && type.is_lib_struct)
       end
 
       # Pointer(T)'s raw byte representation follows the exact semantic owner
