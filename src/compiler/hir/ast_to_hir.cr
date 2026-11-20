@@ -101403,6 +101403,17 @@ module Adamas::HIR
 
       # Ensure parent method is lowered
       lower_function_if_needed(resolved_super_name)
+      # A target reached only through `super` (no direct call lowered it
+      # first) has no recorded result before its body is lowered. Read the
+      # result after lowering, forcing a deferred body as previous_def does;
+      # otherwise the call and every expression built on it (`super - 1`,
+      # an implicit return) are typed Void.
+      if return_type == TypeRef::VOID
+        unless @module.has_function_with_body?(resolved_super_name)
+          force_lower_function_for_return_type(resolved_super_name)
+        end
+        return_type = get_function_return_type(resolved_super_name, args.size, @function_defs[resolved_super_name]?)
+      end
       shim_needed = if func = @module.function_by_name(resolved_super_name)
                       func.blocks.empty?
                     else
