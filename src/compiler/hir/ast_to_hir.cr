@@ -100907,6 +100907,199 @@ module Adamas::HIR
       end
     end
 
+    # Explicit `super` actuals in source shape. Tuple splats are already
+    # expanded into positional values; explicit labels and double-splat
+    # projections stay labelled, in source order, until the selected ancestor
+    # Def assigns them to its parameter slots.
+    private struct SuperSourceArguments
+      getter positional : Array(ValueId)
+      getter named : Array({String, ValueId})
+
+      def initialize(@positional : Array(ValueId), @named : Array({String, ValueId}))
+      end
+
+      # Source order, used only to probe arity-based lookups before a Def
+      # has been selected; never passed as ABI slots.
+      def provisional_values : Array(ValueId)
+        values = positional.dup
+        named.each { |entry| values << entry[1] }
+        values
+      end
+    end
+
+    # Lower explicit `super` actuals left to right, as for any call: `*t`
+    # contributes the tuple elements positionally, while `name: v` and `**nt`
+    # contribute labelled values. Lowering every argument as a plain
+    # expression passed a splatted tuple as one value and bound labels by
+    # position (`super message, target: file` filled the `cause` slot).
+    private def lower_super_source_arguments(
+      ctx : LoweringContext,
+      node : Adamas::Compiler::Frontend::SuperNode,
+      node_args : Array(ExprId),
+    ) : SuperSourceArguments
+      labels = {} of ExprId => String
+      node.named_args.try &.each do |argument|
+        labels[argument.value] = safe_slice_to_string(argument.name) || ""
+      end
+      positional = [] of ValueId
+      named = [] of {String, ValueId}
+      node_args.each do |arg_id|
+        next if arg_id.invalid?
+        if label = labels[arg_id]?
+          named << {label, lower_expr(ctx, arg_id)}
+          next
+        end
+        arg_node = @arena[arg_id]
+        if arg_node.is_a?(Adamas::Compiler::Frontend::SplatNode) && arg_node.double?
+          value = lower_expr(ctx, arg_node.expr)
+          value_type = ctx.type_of(value)
+          value_name = get_type_name_from_ref(value_type)
+          next if value_name == "NamedTuple" || value_name == "NamedTuple()"
+          entries = concrete_named_tuple_entries(value_type)
+          unless entries
+            raise LoweringError.new("argument to double splat must be a named tuple, not #{value_name}", arg_node)
+          end
+          entries.each do |entry|
+            named << {entry[0], emit_named_tuple_literal_element(ctx, value, {entry[1], entry[2]})}
+          end
+          next
+        end
+        positional.concat(expand_splat_args(ctx, [arg_id], @arena))
+      end
+      seen = Set(String).new
+      named.each do |entry|
+        raise LoweringError.new("duplicate key: #{entry[0]}", node) unless seen.add?(entry[0])
+      end
+      SuperSourceArguments.new(positional, named)
+    end
+
+    # Labels (explicit or from a double splat) need a Def-aware slot binding;
+    # positional-only actuals keep the positional default-filling paths.
+    private def super_source_binds_labels?(
+      node : Adamas::Compiler::Frontend::SuperNode,
+      node_args : Array(ExprId),
+    ) : Bool
+      return true if node.named_args.try(&.empty?) == false
+      node_args.any? do |arg_id|
+        !arg_id.invalid? &&
+          (arg_node = @arena[arg_id]).is_a?(Adamas::Compiler::Frontend::SplatNode) &&
+          arg_node.double?
+      end
+    end
+
+    # Overload lookup in source call shape (positional types, then named types
+    # ordered by label), as ordinary named calls select; an arity-only probe
+    # remains as a fallback because the binder below validates the shape.
+    private def lookup_super_source_def(
+      ctx : LoweringContext,
+      base : String,
+      source : SuperSourceArguments,
+    ) : Tuple(String, Adamas::Compiler::Frontend::DefNode)?
+      by_label = {} of String => ValueId
+      source.named.each { |entry| by_label[entry[0]] = entry[1] }
+      names = by_label.keys.sort
+      types = source.positional.map { |value| ctx.type_of(value) }
+      names.each { |name| types << ctx.type_of(by_label[name]) }
+      lookup_function_def_for_call(
+        base, types.size, false, types, false, !names.empty?, names, source.positional.size, true,
+      ) || lookup_function_def_for_call(base, types.size, false, nil)
+    end
+
+    # Assign source-shaped `super` actuals to the ABI slots of `func_def`, as
+    # ordinary named calls do: positional values fill the leading positional
+    # parameters, labels select named and named-only parameters, a
+    # double-splat parameter packs the remaining labels, and an unsupplied
+    # parameter takes its default. Nil when the actuals do not fit the Def.
+    private def bind_super_source_arguments(
+      ctx : LoweringContext,
+      func_def : Adamas::Compiler::Frontend::DefNode,
+      def_arena : Adamas::Compiler::Frontend::ArenaLike,
+      source : SuperSourceArguments,
+    ) : Array(ValueId)?
+      params = function_param_infos(func_def, resolve_arena_for_def(func_def, def_arena))
+      # Validate the whole shape before lowering any default.
+      unused = Set(String).new
+      source.named.each { |entry| unused << entry[0] }
+      positional_index = 0
+      named_only = false
+      absorbs_labels = false
+      params.each do |param|
+        next if param.is_block
+        if named_only_separator?(param)
+          named_only = true
+          next
+        end
+        if param.is_double_splat
+          absorbs_labels = true
+          next
+        end
+        # A positional rest parameter needs a packed Tuple slot that none of
+        # the super resolution paths builds yet.
+        return nil if param.is_splat
+        if !named_only && positional_index < source.positional.size
+          positional_index += 1
+          next
+        end
+        label = named_parameter_label(param)
+        next if label && unused.delete(label)
+        return nil unless param.default_value
+      end
+      return nil if positional_index < source.positional.size
+      return nil unless unused.empty? || absorbs_labels
+
+      remaining = {} of String => ValueId
+      source.named.each { |entry| remaining[entry[0]] = entry[1] }
+      result = [] of ValueId
+      positional_index = 0
+      named_only = false
+      params.each do |param|
+        next if param.is_block
+        if named_only_separator?(param)
+          named_only = true
+          next
+        end
+        if param.is_double_splat
+          rest_labels = remaining.keys
+          rest_values = rest_labels.map { |rest_label| remaining[rest_label] }
+          remaining.clear
+          result << allocate_named_tuple(ctx, rest_values, rest_labels)
+          next
+        end
+        if !named_only && positional_index < source.positional.size
+          result << source.positional[positional_index]
+          positional_index += 1
+        elsif (label = named_parameter_label(param)) && (value = remaining.delete(label))
+          result << value
+        else
+          result << lower_super_default_argument(ctx, func_def, param.default_value.not_nil!, def_arena)
+        end
+      end
+      result
+    end
+
+    # A labelled `super` selects its Def by source shape, but each vector of
+    # bound ABI slot types needs its own body, exactly as an ordinary named
+    # call emits `E#init$String_Nil_String`: an unrestricted parameter
+    # (`target = nil`) must not take the type of whichever caller lowered the
+    # declaration's shared lookup key first. Bind the slot-typed symbol to the
+    # selected declaration. A selection without a registered source binding
+    # (an ancestor's included-module body) keeps its lookup name.
+    private def super_source_exact_target(
+      base : String,
+      selected_name : String,
+      selected_def : Adamas::Compiler::Frontend::DefNode,
+      arg_types : Array(TypeRef),
+      node : Adamas::Compiler::Frontend::Node,
+    ) : String
+      target = mangle_function_name(base, arg_types)
+      return selected_name if target == selected_name
+      return selected_name unless @function_defs[selected_name]?.try(&.same?(selected_def))
+      selected_arena = @function_def_arenas[selected_name]?
+      return selected_name unless selected_arena
+      bind_exact_source_call_target(target, selected_name, selected_def, selected_arena, node, binding_context: "super named arguments")
+      target
+    end
+
     # Lower super call - calls parent class method with same name
     private def lower_super(ctx : LoweringContext, node : Adamas::Compiler::Frontend::SuperNode) : ValueId
       invocation_context = invocation_context_for_current_method(ctx)
@@ -100949,8 +101142,11 @@ module Adamas::HIR
       end
 
       # Lower arguments first to get their types
+      super_source : SuperSourceArguments? = nil
       args = if node_args = node.args
-               node_args.reject(&.invalid?).map { |arg| lower_expr(ctx, arg) }
+               lowered_source = lower_super_source_arguments(ctx, node, node_args)
+               super_source = lowered_source if super_source_binds_labels?(node, node_args)
+               lowered_source.provisional_values
              else
                # If no args, forward current method's parameters
                # Skip the synthetic instance `self` param when present. Class/static
@@ -100960,15 +101156,26 @@ module Adamas::HIR
              end
 
       if invocation_context.method_is_class
-        return lower_class_method_super(ctx, node, invocation_context, class_name, method_name, args)
+        return lower_class_method_super(ctx, node, invocation_context, class_name, method_name, args, super_source)
       end
 
       # Get argument types for mangling
       arg_types = args.map { |arg| ctx.type_of(arg) }
       previous_base = "#{super_start_owner}##{method_name}_previous"
-      if entry = lookup_function_def_for_call(previous_base, args.size, false, arg_types)
+      previous_entry = if source = super_source
+                         lookup_super_source_def(ctx, previous_base, source)
+                       else
+                         lookup_function_def_for_call(previous_base, args.size, false, arg_types)
+                       end
+      if entry = previous_entry
         actual_prev_name, actual_prev_def = entry
-        if params = actual_prev_def.params
+        if source = super_source
+          args = bind_super_source_arguments(ctx, actual_prev_def, function_def_arena_or_current(actual_prev_name), source) ||
+                 raise LoweringError.new("no overload matches #{actual_prev_name} for super named arguments", node)
+          actual_prev_name = super_source_exact_target(
+            previous_base, actual_prev_name, actual_prev_def, args.map { |arg| ctx.type_of(arg) }, node,
+          )
+        elsif params = actual_prev_def.params
           param_count = count_params(params) { |p| !p.is_block && !named_only_separator?(p) }
           if param_count > args.size
             param_idx = 0
@@ -101077,7 +101284,10 @@ module Adamas::HIR
             if !source_super_order_selected && (skip_mod = invocation_context.super_source_module)
               next if actual_module_base == skip_mod || module_base == skip_mod
             end
-            if params = actual_func_def.params
+            if source = super_source
+              args = bind_super_source_arguments(ctx, actual_func_def, def_arena, source) ||
+                     raise LoweringError.new("no overload matches #{module_base}##{method_name} for super named arguments", node)
+            elsif params = actual_func_def.params
               param_count = count_params(params) { |p| !p.is_block && !named_only_separator?(p) }
               if param_count > args.size
                 param_idx = 0
@@ -101175,7 +101385,10 @@ module Adamas::HIR
           actual_func_def = found[0]
           def_arena = found[1]
           module_owner = found[2]
-          if params = actual_func_def.params
+          if source = super_source
+            args = bind_super_source_arguments(ctx, actual_func_def, def_arena, source) ||
+                   raise LoweringError.new("no overload matches #{module_owner}##{method_name} for super named arguments", node)
+          elsif params = actual_func_def.params
             param_count = count_params(params) { |p| !p.is_block && !named_only_separator?(p) }
             if param_count > args.size
               param_idx = 0
@@ -101250,12 +101463,19 @@ module Adamas::HIR
         mangled_name = mangle_function_name(base_method_name, arg_types)
 
         candidate_name = mangled_name
-        candidate_def : Adamas::Compiler::Frontend::DefNode? = @function_defs[mangled_name]?
+        # Provisional actuals of a labelled super are not in slot order, so
+        # their mangled name proves nothing about this owner's signature.
+        candidate_def : Adamas::Compiler::Frontend::DefNode? = super_source ? nil : @function_defs[mangled_name]?
         candidate_numeric_target_types : Array(TypeRef)? = nil
         owner_source_mismatch = nil.as(Tuple(String, String, String)?)
 
         unless candidate_def
-          if entry = lookup_function_def_for_call(base_method_name, args.size, false, arg_types)
+          owner_entry = if source = super_source
+                          lookup_super_source_def(ctx, base_method_name, source)
+                        else
+                          lookup_function_def_for_call(base_method_name, args.size, false, arg_types)
+                        end
+          if entry = owner_entry
             candidate_name, candidate_def = entry
           else
             numeric_entry : Tuple(String, Adamas::Compiler::Frontend::DefNode, Array(TypeRef))? = nil
@@ -101332,7 +101552,13 @@ module Adamas::HIR
             end
           end
           callable = true
-          if params = candidate_def.params
+          if source = super_source
+            if bound = bind_super_source_arguments(ctx, candidate_def, candidate_arena, source)
+              candidate_args = bound
+            else
+              callable = false
+            end
+          elsif params = candidate_def.params
             param_count = count_params(params) { |p| !p.is_block && !named_only_separator?(p) }
             if param_count > candidate_args.size
               param_idx = 0
@@ -101362,6 +101588,8 @@ module Adamas::HIR
                 set_function_def_arena(layout_name, resolve_arena_for_def(candidate_def, candidate_arena))
               end
               super_method_name = layout_name
+            elsif super_source
+              super_method_name = super_source_exact_target(base_method_name, candidate_name, candidate_def, candidate_arg_types, node)
             else
               # An untyped ancestor def is registered once under its arity key
               # (`B#initialize$arity2`), but each argument-type vector needs its
@@ -101496,6 +101724,7 @@ module Adamas::HIR
       class_name : String,
       method_name : String,
       args : Array(ValueId),
+      source : SuperSourceArguments? = nil,
     ) : ValueId
       class_info = @class_info[class_name]? || @class_info[strip_generic_args(class_name)]?
       # time.cr's `Time::DayOfWeek.from_value` -> `super(value)` reaches
@@ -101514,11 +101743,19 @@ module Adamas::HIR
 
       while probe_owner && seen_owners.add?(probe_owner)
         owner = probe_owner
-        if entry = lookup_function_def_for_call("#{owner}.#{method_name}", args.size, false, arg_types)
+        owner_entry = if source
+                        lookup_super_source_def(ctx, "#{owner}.#{method_name}", source)
+                      else
+                        lookup_function_def_for_call("#{owner}.#{method_name}", args.size, false, arg_types)
+                      end
+        if entry = owner_entry
           def_name, target_def = entry
           def_arena = function_def_arena_or_current(def_name)
           call_args = args.dup
-          if params = target_def.params
+          if source
+            call_args = bind_super_source_arguments(ctx, target_def, def_arena, source) ||
+                        raise LoweringError.new("no overload matches #{def_name} for super named arguments in #{class_name}.#{method_name}", node)
+          elsif params = target_def.params
             param_idx = 0
             each_param(params) do |param|
               next if param.is_block || named_only_separator?(param)
