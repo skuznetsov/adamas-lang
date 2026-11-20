@@ -5294,6 +5294,17 @@ prove absence of transient
 mutate-restore events, external stdlib/toolchain closure, or safety against a
 same-UID hostile writer.
 
+BOOTSTRAP IR COMPARISON INPUT BINDING VERIFIED OFFLINE.
+`compare_bootstrap_stages.sh` now preflights all selected stages against
+the v3 chain manifest before it runs any compiler. It uses canonical
+artifacts even if a stable alias points elsewhere. The selected output
+hashes and producer lineage must agree with the receipt. Input hashes
+are checked again before emission and before a successful comparison.
+Manifestless comparisons identify their input as manual. The six
+comparison and 28 readiness validator examples pass. The new comparison
+example replaces stage two and checks that even stage one stays unrun.
+A real stage pair remains blocked at the pending `CLI#run_check` result.
+
 RUN_SAFE ROOTED-ANCESTRY RESOURCE OWNER VERIFIED; B4-F REMAINS OPEN.
 `scripts/run_safe.sh` now owns a versioned resource row and can publish it to a
 new atomic evidence file that target output cannot impersonate. Numeric RSS is

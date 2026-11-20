@@ -112,23 +112,10 @@ valid_sha256() {
 }
 
 valid_evidence_file "$MANIFEST" || reject "manifest_shape"
-awk '
-  index($0, "=") < 2 { bad = 1; next }
-  {
-    key = substr($0, 1, index($0, "=") - 1)
-    if (key !~ /^[A-Za-z][A-Za-z0-9_]*$/ || seen[key]++) bad = 1
-  }
-  END { exit (NR > 0 && !bad) ? 0 : 1 }
-' "$MANIFEST" || reject "manifest_shape"
+bootstrap_manifest_has_unique_keys "$MANIFEST" || reject "manifest_shape"
 
 manifest_value() {
-  local key="$1"
-  awk -v wanted="$key" '
-    index($0, "=") > 0 {
-      key = substr($0, 1, index($0, "=") - 1)
-      if (key == wanted) print substr($0, index($0, "=") + 1)
-    }
-  ' "$MANIFEST"
+  bootstrap_manifest_value "$MANIFEST" "$1"
 }
 
 require_value() {

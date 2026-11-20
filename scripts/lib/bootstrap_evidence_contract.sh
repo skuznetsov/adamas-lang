@@ -12,6 +12,26 @@ bootstrap_file_nlink() {
   fi
 }
 
+bootstrap_manifest_has_unique_keys() {
+  awk '
+    index($0, "=") < 2 { bad = 1; next }
+    {
+      key = substr($0, 1, index($0, "=") - 1)
+      if (key !~ /^[A-Za-z][A-Za-z0-9_]*$/ || seen[key]++) bad = 1
+    }
+    END { exit (NR > 0 && !bad) ? 0 : 1 }
+  ' "$1"
+}
+
+bootstrap_manifest_value() {
+  awk -v wanted="$2" '
+    index($0, "=") > 0 {
+      key = substr($0, 1, index($0, "=") - 1)
+      if (key == wanted) print substr($0, index($0, "=") + 1)
+    }
+  ' "$1"
+}
+
 bootstrap_directory_identity() {
   [[ -d "$1" && ! -L "$1" ]] || return 1
   if [[ "$(uname -s)" == "Darwin" ]]; then
