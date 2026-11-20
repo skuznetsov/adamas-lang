@@ -3821,7 +3821,8 @@ module Adamas
           # Add fields (ivars)
           info.ivars.each do |ivar|
             field_type = convert_type(ivar.type)
-            mir_type.add_field(ivar.name, field_type, ivar.offset.to_u32)
+            field_flags = ivar.inline_small_scalar_tuple ? Field::FLAG_INLINE_SMALL_SCALAR_TUPLE : 0_u32
+            mir_type.add_field(ivar.name, field_type, ivar.offset.to_u32, field_flags)
           end
         end
         @mir_module.refresh_union_storage_kinds
@@ -5528,6 +5529,20 @@ module Adamas
         # Create allocation with proper size
         ptr = builder.alloc(strategy, mir_type_ref, alloc_size)
 
+        # Only class-field default lowering marks its tuple source for zeroing.
+        # Generic tuple allocations (including out/uninitialized storage) retain
+        # their existing initialization behavior.
+        if alloc.zero_initialize
+          raise "zero-initialized tuple allocation must be a value allocation without arguments" unless alloc.is_value_type && alloc.constructor_args.empty?
+          tuple_type = @mir_module.type_registry.get(mir_type_ref) ||
+                       raise "zero-initialized tuple allocation has no MIR type"
+          raise "zero-initialized tuple allocation is outside the scalar tuple contract" unless small_scalar_tuple_type?(tuple_type)
+          zero = builder.const_int(0_i64, TypeRef::UINT8)
+          size = builder.const_int(tuple_type.size.to_i64, TypeRef::UINT64)
+          volatile = builder.const_bool(false)
+          builder.extern_call("llvm.memset.p0.i64", [ptr, zero, size, volatile], TypeRef::VOID)
+        end
+
         # Stamp class allocations with their type_id in the header (vtable slot).
         if !alloc.is_value_type
           if mir_type = @mir_module.type_registry.get(mir_type_ref)
@@ -5621,7 +5636,9 @@ module Adamas
                               (field = fields[idx]?) &&
                               (field_hir_type = hir_types[idx]?) &&
                               (field_hir_type == HIR::TypeRef::NIL ||
-                               field_store_uses_inline_memcopy?(field_hir_type, mir_type_ref))
+                               field_store_uses_inline_memcopy?(field_hir_type, mir_type_ref) ||
+                               inline_small_scalar_tuple_class_field?(
+                                 field_hir_type, mir_type_ref, field.name, field.offset.to_i32))
                              lower_field_store_to_ptr(
                                ptr,
                                mir_type_ref,
@@ -6076,6 +6093,102 @@ module Adamas
         false
       end
 
+      # Ordinary reference-class ivars with small flat scalar tuples store the
+      # tuple bytes inline. This is intentionally separate from
+      # field_store_uses_inline_memcopy?: that predicate also controls incidental
+      # call-parameter ABI eligibility and must retain the existing struct rules.
+      private def inline_small_scalar_tuple_class_field?(
+        field_hir_type : HIR::TypeRef,
+        object_mir_type : TypeRef?,
+        field_name : String,
+        field_offset : Int32,
+      ) : Bool
+        return false unless object_mir_type
+        owner = @mir_module.type_registry.get(object_mir_type)
+        return false unless owner
+        fields = owner.fields
+        return false unless fields
+        expected_offset = field_offset.to_u32
+        field = fields.find do |candidate|
+          candidate.name == field_name && candidate.offset == expected_offset
+        end
+        unless field
+          return false unless fields.any? { |candidate| candidate.name == field_name && candidate.inline_small_scalar_tuple? }
+          expected_type_ref = convert_type(field_hir_type)
+          matching_type = fields.find do |candidate|
+            candidate.name == field_name && candidate.inline_small_scalar_tuple? &&
+              candidate.type_ref == expected_type_ref
+          end
+          if matching_type
+            raise "inline scalar tuple field offset changed for #{owner.name}##{field_name}"
+          end
+          raise "inline scalar tuple field type changed for #{owner.name}##{field_name}"
+        end
+        # The published exact-owner field flag is the representation authority.
+        # Without it, synthetic/non-reference accesses and legacy fields retain
+        # their existing carrier lowering. Once it is set, inconsistent owner or
+        # tuple metadata is a broken layout publication and must not silently
+        # fall through to pointer-carrier loads/stores.
+        return false unless field.inline_small_scalar_tuple?
+        unless owner.kind == TypeKind::Reference
+          raise "inline scalar tuple field belongs to non-reference owner #{owner.name}##{field_name}"
+        end
+
+        unless field.offset == field_offset.to_u32
+          raise "inline scalar tuple field offset changed for #{owner.name}##{field_name}"
+        end
+
+        expected_type_ref = convert_type(field_hir_type)
+        unless field.type_ref == expected_type_ref
+          raise "inline scalar tuple field type changed for #{owner.name}##{field_name}"
+        end
+
+        tuple_type = @mir_module.type_registry.get(expected_type_ref) ||
+                     raise "inline scalar tuple field has no MIR type for #{owner.name}##{field_name}"
+        unless small_scalar_tuple_type?(tuple_type)
+          raise "inline scalar tuple field has incompatible MIR geometry for #{owner.name}##{field_name}"
+        end
+
+        element_types = tuple_type.element_types.not_nil!
+        tuple_layout = Adamas::LayoutContract.tuple_slot_layout(element_types)
+        unless tuple_type.size == tuple_layout.size && tuple_type.alignment == tuple_layout.align
+          raise "inline scalar tuple field tuple layout changed for #{owner.name}##{field_name}"
+        end
+
+        field_end = field.offset.to_u64 + tuple_layout.size
+        if field_end > owner.size
+          raise "inline scalar tuple field exceeds owner size for #{owner.name}##{field_name}"
+        end
+        if next_field = fields.select { |candidate| candidate.offset > field.offset }.min_by?(&.offset)
+          if field_end > next_field.offset.to_u64
+            raise "inline scalar tuple field overlaps #{owner.name}##{next_field.name}"
+          end
+        end
+
+        true
+      end
+
+      private def small_scalar_tuple_type?(tuple_type : Type) : Bool
+        return false unless tuple_type.kind.tuple?
+        return false unless tuple_type.size > 0_u64 && tuple_type.size <= pointer_word_bytes_u64
+        elements = tuple_type.element_types
+        return false unless elements && !elements.empty?
+        elements.all? do |element|
+          (element.kind.primitive? || element.kind.enum?) && element.size > 0_u64
+        end
+      end
+
+      # Tuple values are represented by pointers. A read from a mutable inline
+      # slot needs its own payload so a later store cannot change that value.
+      private def copy_inline_tuple_value(builder : Builder, type_ref : TypeRef, source : ValueId) : ValueId
+        tuple_type = @mir_module.type_registry.get(type_ref).not_nil!
+        copy = builder.alloc(MemoryStrategy::GC, type_ref, tuple_type.size, tuple_type.alignment.to_u32)
+        builder.memcopy(copy, source, tuple_type.size)
+        @stats.gc_allocations += 1
+        @mir_module.uses_gc = true
+        builder.bitcast(copy, type_ref)
+      end
+
       # Inline-container structs (currently Hash::Entry/Slice/StaticArray families)
       # store their own field payloads as inline bytes. A primitive Tuple field read
       # from such a receiver must therefore borrow the field address; loading a ptr
@@ -6104,6 +6217,11 @@ module Adamas
         # GEP to field address
         # field_offset is byte offset from object start
         field_ptr = builder.gep(obj_ptr, [field.field_offset.to_u32], TypeRef::POINTER)
+
+        if inline_small_scalar_tuple_class_field?(
+             field_hir_type, obj_mir_type, field.field_name, field.field_offset)
+          return copy_inline_tuple_value(builder, convert_type(field_hir_type), field_ptr)
+        end
 
         # Tuple allocation stores struct pointers regardless of the struct's
         # byte size. Resolve that slot contract before ordinary field inlining
@@ -6344,6 +6462,18 @@ module Adamas
 
         # GEP to field address + store
         field_ptr = builder.gep(obj_ptr, [field_offset.to_u32], TypeRef::POINTER)
+
+        # Copy the tuple payload into the class-owned inline slot. Keep this
+        # owner-aware route local to FieldSet so container slots and call ABI
+        # classification continue using their existing carrier rules.
+        if inline_small_scalar_tuple_class_field?(
+             field_hir_type, obj_mir_type, field_name, field_offset)
+          tuple_size = hir_type_inline_size(field_hir_type).to_u64
+          if tuple_size > 0_u64
+            builder.memcopy(field_ptr, value, tuple_size)
+            return value
+          end
+        end
 
         # For struct, lib struct, and StaticArray fields with inline size > pointer size,
         # copy the data inline using memcpy. Smaller structs (≤ 8 bytes) can be stored
@@ -11887,9 +12017,7 @@ module Adamas
             return gep
           end
           if hir_type_is_inline_pointer_tuple?(elem_hir)
-            @inline_struct_ptrs << load.id
-            @inline_struct_ptrs << gep
-            return gep
+            return copy_inline_tuple_value(builder, result_type, gep)
           end
           if hir_type_is_inline_container_struct?(elem_hir)
             @inline_struct_ptrs << gep
@@ -11906,8 +12034,7 @@ module Adamas
             return ptr
           end
           if hir_type_is_inline_pointer_tuple?(load.type)
-            @inline_struct_ptrs << load.id
-            return ptr
+            return copy_inline_tuple_value(builder, result_type, ptr)
           end
           if hir_type_is_inline_container_struct?(load.type)
             @inline_struct_ptrs << load.id

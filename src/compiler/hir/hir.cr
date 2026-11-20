@@ -517,6 +517,7 @@ module Adamas::HIR
   class Allocate < Value
     getter constructor_args : Array(ValueId)
     getter is_value_type : Bool # true for struct (stack), false for class (heap)
+    property zero_initialize : Bool = false
 
     def initialize(id : ValueId, type : TypeRef, @constructor_args : Array(ValueId) = [] of ValueId, @is_value_type : Bool = false)
       super(id, type)
@@ -528,6 +529,7 @@ module Adamas::HIR
       io << "%" << @id << " = allocate"
       io << " (struct)" if @is_value_type
       io << " " << @type.id
+      io << " [zero-init]" if @zero_initialize
       unless @constructor_args.empty?
         io << "("
         Adamas::HIR.write_value_id_list(io, @constructor_args)

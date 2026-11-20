@@ -28936,13 +28936,11 @@ changes. No stdlib edits.
 - Fresh S1 → S2 with installed 1.22.3 (205.8s) and bundled 1.18.2
   (231.67s) stops at the existing `CLI#run_check` pending result. Source
   seal `b42a678da9898061bdc06e48a098e7b23d70d6b279fc8f0ae74fd3fea0382b59`.
-- [ ] Reconcile field layout with Crystal for inline values and existing
-  pointer carriers. With a UInt8 field on either side, stock Crystal
-  reports 8 bytes for a two-byte Crystal struct and a two-byte tuple or
-  named tuple. Adamas reports 24 for both. The current small-struct gate
-  gives 16 for the struct and leaves its alignment at a pointer word.
-  A Proc field reports 24 versus 32 because its field carrier is one
-  pointer. C union and packed C layouts have separate storage rules.
+- [ ] Reconcile field layout with Crystal for user structs and Proc values.
+  With a UInt8 field on either side, Crystal reports 8 bytes for a two-byte
+  user struct and Adamas reports 24. The current small-struct gate gives 16
+  and leaves alignment at a pointer word. A Proc field reports 24 versus
+  32 in Crystal because the Adamas field carrier is one pointer.
 - [x] Share the declared enum carrier between HIR field geometry and
   MIR/LLVM storage. Byte, signed byte, and wide enum fields match Crystal
   1.22.3 on object size, neighbor values and typed access.
@@ -29061,3 +29059,23 @@ changes. No stdlib edits.
   `aec0fab900d0f897fe548be64d2e8a2d42df452fbe66a84f6158f5cc75484093`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (212.58s) and bundled 1.18.2 (207.16s). Neither run emits S2.
+
+### Small scalar tuple class fields (2026-11-20)
+
+- [x] Carry inline Tuple and NamedTuple storage for word-sized scalar
+  payloads from the class ivar layout to MIR. Field stores copy the payload.
+  Field and typed-pointer reads materialize an independent value so a later
+  write cannot alter a previous read. The field route validates the published
+  owner, type and bounds before copying.
+- Crystal 1.22.3 and the candidate agree on native sizes, field offsets,
+  defaults, subclass layout and value snapshots in lazy and eager HIR.
+  The previous dev compiler fails the class size assertion. An intermediate
+  layout-only candidate fails the pointer-read snapshot assertion.
+- Fresh S1 → S2 at source seal
+  `f235f3fca688dbd21c72fb3fe4b9b969916a515466ef40e0b678fcfb64a8e434`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (219.63s) and bundled 1.18.2 (230.90s). Neither run produces S2.
+- [ ] Compare nested, reference-carrying and wider tuple class fields with
+  Crystal. On the parent and candidate, a reference-carrying tuple's
+  pointer-read snapshot changes after a store. Measure the cost of
+  materializing address-derived tuple snapshots before optimizing copies.

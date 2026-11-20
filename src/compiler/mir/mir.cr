@@ -221,6 +221,7 @@ module Adamas::MIR
 
     FLAG_NILABLE  = 0x0001_u32
     FLAG_CAPTURED = 0x0002_u32  # Captured in closure
+    FLAG_INLINE_SMALL_SCALAR_TUPLE = 0x0004_u32
 
     def initialize(@name, @type_ref, @offset, @flags = 0_u32)
     end
@@ -231,6 +232,10 @@ module Adamas::MIR
 
     def captured? : Bool
       (@flags & FLAG_CAPTURED) != 0
+    end
+
+    def inline_small_scalar_tuple? : Bool
+      (@flags & FLAG_INLINE_SMALL_SCALAR_TUPLE) != 0
     end
   end
 

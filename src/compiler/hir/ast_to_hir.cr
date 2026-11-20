@@ -1061,7 +1061,8 @@ module Adamas::HIR
 
   # Instance variable info for class layout
   record IVarInfo, name : String, type : TypeRef, offset : Int32,
-    default_source : IVarDefaultSource? = nil do
+    default_source : IVarDefaultSource? = nil,
+    inline_small_scalar_tuple : Bool = false do
     def default_expr_id : Adamas::Compiler::Frontend::ExprId?
       default_source.try(&.expr_id)
     end
@@ -28226,6 +28227,7 @@ module Adamas::HIR
               proc_type,
               ivar.offset,
               default_source: ivar.default_source,
+              inline_small_scalar_tuple: ivar.inline_small_scalar_tuple,
             )
             owner_refined = true
           end
@@ -29132,14 +29134,17 @@ module Adamas::HIR
                       else
                         canonical_ivar_storage_type_ref(ivar.type, @current_class, ivar.name)
                       end
-          offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
+          inline_tuple = inline_small_scalar_tuple_class_field?(ivar_type, is_struct, is_c_struct)
+          offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
           new_ivars << IVarInfo.new(
             ivar.name,
             ivar_type,
             offset,
-            default_source: ivar.default_source
+            default_source: ivar.default_source,
+            inline_small_scalar_tuple: inline_tuple
           )
-          offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
+          offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct,
+            inline_small_scalar_tuple: inline_tuple)
         end
         ivar_idx += 1
       end
@@ -44278,7 +44283,8 @@ module Adamas::HIR
             ivar_name,
             resolved_type,
             existing.offset,
-            default_source: resolved_default_source
+            default_source: resolved_default_source,
+            inline_small_scalar_tuple: existing.inline_small_scalar_tuple
           )
           if existing.type == TypeRef::VOID && resolved_type != TypeRef::VOID
             realign_registered_ivars(ivars, offset_ref, is_struct, is_c_struct, class_name)
@@ -44333,7 +44339,8 @@ module Adamas::HIR
             ivar_name,
             resolved_type,
             existing.offset,
-            default_source: resolved_default_source
+            default_source: resolved_default_source,
+            inline_small_scalar_tuple: existing.inline_small_scalar_tuple
           )
           if existing.type == TypeRef::VOID && resolved_type != TypeRef::VOID
             return realign_registered_ivar_offsets(ivars, is_struct, is_c_struct, class_name)
@@ -44342,14 +44349,17 @@ module Adamas::HIR
         return offset
       end
 
-      aligned_offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
+      inline_tuple = inline_small_scalar_tuple_class_field?(ivar_type, is_struct, is_c_struct)
+      aligned_offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
       ivars << IVarInfo.new(
         ivar_name,
         ivar_type,
         aligned_offset,
-        default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name)
+        default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name),
+        inline_small_scalar_tuple: inline_tuple
       )
-      aligned_offset + class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
+      aligned_offset + class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct,
+        inline_small_scalar_tuple: inline_tuple)
     end
 
     # A generic superclass needs a concrete ClassInfo before the child copies
@@ -46804,10 +46814,13 @@ module Adamas::HIR
                 STDERR.puts "[ALIGN_IVAR] iter=#{iteration} class=#{class_name} ivar=#{ivar.name} type_id=#{ivar_type.id} primitive_or_unknown"
               end
             end
-            offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
+            inline_tuple = inline_small_scalar_tuple_class_field?(ivar_type, info.is_struct, is_c_struct)
+            offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
             new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
-              default_source: ivar.default_source)
-            offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct)
+              default_source: ivar.default_source,
+              inline_small_scalar_tuple: inline_tuple)
+            offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct,
+              inline_small_scalar_tuple: inline_tuple)
             ivar_idx += 1
           end
           layout_owner_context_restore(saved_ctx)
@@ -46821,7 +46834,8 @@ module Adamas::HIR
           unless changed
             new_ivars.each_with_index do |iv, i|
               old_ivar = info.ivars[i]
-              if iv.offset != old_ivar.offset || iv.type != old_ivar.type
+              if iv.offset != old_ivar.offset || iv.type != old_ivar.type ||
+                 iv.inline_small_scalar_tuple != old_ivar.inline_small_scalar_tuple
                 changed = true
                 break
               end
@@ -46896,10 +46910,13 @@ module Adamas::HIR
         ivar = source_ivars[ivar_idx]
         @layout_ivar_context = ivar.name
         ivar_type = authoritative_ivar_storage_type_ref(ivar, class_name)
-        offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name))
+        inline_tuple = inline_small_scalar_tuple_class_field?(ivar_type, info.is_struct, is_c_struct)
+        offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
         new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
-          default_source: ivar.default_source)
-        offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct)
+          default_source: ivar.default_source,
+          inline_small_scalar_tuple: inline_tuple)
+        offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct,
+          inline_small_scalar_tuple: inline_tuple)
         ivar_idx += 1
       end
       layout_owner_context_restore(saved_ctx)
@@ -47159,7 +47176,8 @@ module Adamas::HIR
               while own_idx < own_ivars.size
                 ivar = own_ivars[own_idx]
                 new_ivars << IVarInfo.new(ivar.name, ivar.type, ivar.offset + offset_adjust,
-                  default_source: ivar.default_source)
+                  default_source: ivar.default_source,
+                  inline_small_scalar_tuple: ivar.inline_small_scalar_tuple)
                 own_idx += 1
               end
 
@@ -49239,6 +49257,8 @@ module Adamas::HIR
             # Enums are registered as Struct (no TypeKind::Enum) but are integer
             # value types: their defaults are plain scalar literals.
             ivar_is_struct = !!(type_desc && type_desc.kind == TypeKind::Struct) && !enum_type_ref?(ivar.type)
+            ivar_is_inline_tuple = ivar.inline_small_scalar_tuple
+            ivar_needs_aggregate_value = ivar_is_struct || ivar_is_inline_tuple
             resolved_literal = with_ivar_default_source(ctx, ivar, class_name) do
               try_resolve_simple_default(default_node, default_arena, ivar.type)
             end
@@ -49246,7 +49266,7 @@ module Adamas::HIR
             # under the inline-struct ABI the field store memcpy's from the value's
             # address, so a scalar-register source crashes. Route struct ivars to
             # the zero-struct fallback (below) instead.
-            if resolved_literal && !ivar_is_struct
+            if resolved_literal && !ivar_needs_aggregate_value
               default_val = Literal.new(ctx.next_id, ivar.type, resolved_literal)
               ctx.emit(default_val)
               ivar_store = FieldSet.new(ctx.next_id, ivar.type, obj_id, ivar.name, default_val.id, ivar.offset)
@@ -49273,20 +49293,28 @@ module Adamas::HIR
             default_id = with_ivar_default_source(ctx, ivar, class_name) do
               try_lower_enum_symbol_for_ivar(ctx, class_name, ivar.type, default_node) || lower_expr(ctx, default_expr_id)
             end
-            # If a struct-typed ivar default degraded to a non-struct scalar — an
-            # unresolvable module struct constant (e.g. Arena::INVALID_INDEX) that
-            # lower_expr collapses to `literal 0 : Int32` — storing it would memcpy
-            # from a scalar register under the inline-struct ABI (SIGSEGV). Fall
-            # back to a zero-filled struct, matching the no-default struct path and
-            # @volatile_fd. The declared default is lost either way (documented:
-            # "default ivar values from modules not yet implemented").
-            if ivar_is_struct
+            # Inline tuple fields require an exact aggregate source because MIR
+            # copies their bytes directly. Keep the existing zero-struct fallback
+            # for user structs, whose module-valued defaults are still unresolved.
+            if ivar_needs_aggregate_value
               lowered_desc = @module.get_type_descriptor(ctx.type_of(default_id))
-              unless lowered_desc && lowered_desc.kind == TypeKind::Struct
-                zero_struct = Allocate.new(ctx.next_id, ivar.type, [] of ValueId, true)
-                ctx.emit(zero_struct)
-                ctx.register_type(zero_struct.id, ivar.type)
-                default_id = zero_struct.id
+              lowered_aggregate = if ivar_is_inline_tuple
+                                    lowered_desc && (lowered_desc.kind == TypeKind::Tuple || lowered_desc.kind == TypeKind::NamedTuple)
+                                  else
+                                    lowered_desc && lowered_desc.kind == TypeKind::Struct
+                                  end
+              if ivar_is_inline_tuple
+                unless lowered_aggregate && ctx.type_of(default_id) == ivar.type
+                  raise LoweringError.new(
+                    "inline scalar tuple default for #{class_name}##{ivar.name} lowered to an incompatible value",
+                    default_node
+                  )
+                end
+              elsif !lowered_aggregate
+                zero_value = Allocate.new(ctx.next_id, ivar.type, [] of ValueId, true)
+                ctx.emit(zero_value)
+                ctx.register_type(zero_value.id, ivar.type)
+                default_id = zero_value.id
               end
             end
             ivar_store = FieldSet.new(ctx.next_id, ivar.type, obj_id, ivar.name, default_id, ivar.offset)
@@ -49294,6 +49322,15 @@ module Adamas::HIR
             next
           end
           # Fall through for lazy getters: zero/nil the field below
+        end
+
+        if ivar.inline_small_scalar_tuple
+          zero_value = Allocate.new(ctx.next_id, ivar.type, [] of ValueId, true)
+          zero_value.zero_initialize = true
+          ctx.emit(zero_value)
+          ctx.register_type(zero_value.id, ivar.type)
+          ctx.emit(FieldSet.new(ctx.next_id, ivar.type, obj_id, ivar.name, zero_value.id, ivar.offset))
+          next
         end
 
         # V2 heap-allocates structs, so Literal(0) creates a null pointer.
@@ -50915,13 +50952,15 @@ module Adamas::HIR
             # Enums are registered as Struct (no TypeKind::Enum) but are integer
             # value types: their defaults are plain scalar literals.
             ivar_is_struct = !!(type_desc && type_desc.kind == TypeKind::Struct) && !enum_type_ref?(ivar.type)
+            ivar_is_inline_tuple = ivar.inline_small_scalar_tuple
+            ivar_needs_aggregate_value = ivar_is_struct || ivar_is_inline_tuple
             resolved_literal = with_ivar_default_source(ctx, ivar, class_name) do
               try_resolve_simple_default(default_node, default_arena, ivar.type)
             end
             # Struct-typed ivars are never initialized from a scalar literal (the
             # inline-struct field store memcpy's from the value's address); route
             # them to the zero-struct fallback instead.
-            if resolved_literal && !ivar_is_struct
+            if resolved_literal && !ivar_needs_aggregate_value
               default_val = Literal.new(ctx.next_id, ivar.type, resolved_literal)
               ctx.emit(default_val)
               ivar_store = FieldSet.new(ctx.next_id, ivar.type, alloc.id, ivar.name, default_val.id, ivar.offset)
@@ -50943,26 +50982,43 @@ module Adamas::HIR
             default_id = with_ivar_default_source(ctx, ivar, class_name) do
               try_lower_enum_symbol_for_ivar(ctx, class_name, ivar.type, default_node) || lower_expr(ctx, default_expr_id)
             end
-            # If a struct-typed ivar default degraded to a non-struct scalar — an
-            # unresolvable module struct constant (e.g. Arena::INVALID_INDEX) that
-            # lower_expr collapses to `literal 0 : Int32` — storing it would memcpy
-            # from a scalar register under the inline-struct ABI (SIGSEGV). Fall
-            # back to a zero-filled struct, matching the no-default struct path and
-            # @volatile_fd. The declared default is lost either way (documented:
-            # "default ivar values from modules not yet implemented").
-            if ivar_is_struct
+            # Inline tuple fields require an exact aggregate source because MIR
+            # copies their bytes directly. Keep the existing zero-struct fallback
+            # for user structs, whose module-valued defaults are still unresolved.
+            if ivar_needs_aggregate_value
               lowered_desc = @module.get_type_descriptor(ctx.type_of(default_id))
-              unless lowered_desc && lowered_desc.kind == TypeKind::Struct
-                zero_struct = Allocate.new(ctx.next_id, ivar.type, [] of ValueId, true)
-                ctx.emit(zero_struct)
-                ctx.register_type(zero_struct.id, ivar.type)
-                default_id = zero_struct.id
+              lowered_aggregate = if ivar_is_inline_tuple
+                                    lowered_desc && (lowered_desc.kind == TypeKind::Tuple || lowered_desc.kind == TypeKind::NamedTuple)
+                                  else
+                                    lowered_desc && lowered_desc.kind == TypeKind::Struct
+                                  end
+              if ivar_is_inline_tuple
+                unless lowered_aggregate && ctx.type_of(default_id) == ivar.type
+                  raise LoweringError.new(
+                    "inline scalar tuple default for #{class_name}##{ivar.name} lowered to an incompatible value",
+                    default_node
+                  )
+                end
+              elsif !lowered_aggregate
+                zero_value = Allocate.new(ctx.next_id, ivar.type, [] of ValueId, true)
+                ctx.emit(zero_value)
+                ctx.register_type(zero_value.id, ivar.type)
+                default_id = zero_value.id
               end
             end
             ivar_store = FieldSet.new(ctx.next_id, ivar.type, alloc.id, ivar.name, default_id, ivar.offset)
             ctx.emit(ivar_store)
             next
           end
+        end
+
+        if ivar.inline_small_scalar_tuple
+          zero_value = Allocate.new(ctx.next_id, ivar.type, [] of ValueId, true)
+          zero_value.zero_initialize = true
+          ctx.emit(zero_value)
+          ctx.register_type(zero_value.id, ivar.type)
+          ctx.emit(FieldSet.new(ctx.next_id, ivar.type, alloc.id, ivar.name, zero_value.id, ivar.offset))
+          next
         end
 
         # V2 heap-allocates structs, so Literal(0) creates a null pointer.
@@ -67944,6 +68000,7 @@ module Adamas::HIR
       type : TypeRef,
       c_context : Bool = false,
       packed_owner_name : String? = nil,
+      inline_small_scalar_tuple : Bool = false,
     ) : Int32
       # A packed C struct lowers every direct member at byte alignment,
       # independently of the member's natural scalar or aggregate alignment.
@@ -67970,6 +68027,9 @@ module Adamas::HIR
         end
         if desc = @module.get_type_descriptor(type)
           if desc.kind == TypeKind::Tuple || desc.kind == TypeKind::NamedTuple
+            if inline_small_scalar_tuple
+              return hir_tuple_storage_alignment(desc.type_params)
+            end
             tuple_size = hir_tuple_storage_size(desc.type_params)
             return pointer_word_bytes_i32 if tuple_size <= pointer_word_bytes_i32
             return hir_tuple_storage_alignment(desc.type_params)
@@ -68019,12 +68079,13 @@ module Adamas::HIR
       type : TypeRef,
       c_context : Bool = false,
       zero_sized_nil : Bool = false,
+      inline_small_scalar_tuple : Bool = false,
     ) : Int32
       # B1a0 ledger: drop any stale branch record so the read below reflects
       # THIS resolution, then attribute the slot to the current owner layout.
       ledger_dep = Adamas::LayoutProbe.ledger_enabled? && !@layout_owner_context.nil?
       @probe_branch_by_type.delete(type.id) if ledger_dep
-      result = field_storage_size_impl(type, c_context, zero_sized_nil)
+      result = field_storage_size_impl(type, c_context, zero_sized_nil, inline_small_scalar_tuple)
       if Adamas::LayoutProbe.enabled?
         log_field_slot_decision(type, c_context, result)
       end
@@ -68153,6 +68214,7 @@ module Adamas::HIR
       type : TypeRef,
       c_context : Bool = false,
       zero_sized_nil : Bool = false,
+      inline_small_scalar_tuple : Bool = false,
     ) : Int32
       storage = type_size(type, c_context)
       # Inline struct ABI: large structs (> pointer size) are stored INLINE.
@@ -68187,6 +68249,7 @@ module Adamas::HIR
       if !c_context && storage > 0 && storage < pointer_word_bytes_i32
         if desc = @module.get_type_descriptor(type)
           if desc.kind == HIR::TypeKind::Tuple || desc.kind == HIR::TypeKind::NamedTuple
+            return storage if inline_small_scalar_tuple
             return pointer_word_bytes_i32
           end
         end
@@ -68202,15 +68265,19 @@ module Adamas::HIR
       class_name : String?,
       is_struct : Bool,
       c_context : Bool = false,
+      inline_small_scalar_tuple : Bool = false,
     ) : Int32
-      return field_storage_size(type, c_context) unless type == TypeRef::NIL && class_name
+      return field_storage_size(type, c_context,
+        inline_small_scalar_tuple: inline_small_scalar_tuple) unless type == TypeRef::NIL && class_name
 
       # Keep legacy C-context sizing separate from the exact owner-kind gate:
       # the name heuristic is still supplied as c_context by existing callers,
       # while only registered lib structs are excluded from zero-byte Nil.
       owner_is_struct = class_ivar_owner_struct_kind?(class_name)
       struct_field = owner_is_struct.nil? ? is_struct : owner_is_struct.not_nil!
-      field_storage_size(type, c_context, zero_sized_nil: !struct_field && !@lib_structs.includes?(class_name))
+      field_storage_size(type, c_context,
+        zero_sized_nil: !struct_field && !@lib_structs.includes?(class_name),
+        inline_small_scalar_tuple: inline_small_scalar_tuple)
     end
 
     # Early source-registration paths do not all carry the owner's layout flags.
@@ -68250,6 +68317,49 @@ module Adamas::HIR
       nil
     end
 
+    # Small scalar tuple fields are admitted only from an ordinary reference
+    # class's final ivar layout. Callers pass this fact explicitly so an ambient
+    # owner scope cannot change tuple/container geometry while recursively
+    # sizing another type.
+    private def inline_small_scalar_tuple_class_field?(
+      type : TypeRef,
+      is_struct : Bool,
+      is_c_struct : Bool,
+    ) : Bool
+      !is_struct && !is_c_struct && small_scalar_tuple_type?(type)
+    end
+
+    private def small_scalar_tuple_type?(type : TypeRef) : Bool
+      desc = @module.get_type_descriptor(type)
+      return false unless desc && (desc.kind == TypeKind::Tuple || desc.kind == TypeKind::NamedTuple)
+      return false unless desc.type_params.size > 0
+
+      size = hir_tuple_storage_size(desc.type_params)
+      return false unless size > 0 && size <= pointer_word_bytes_i32
+      desc.type_params.all? { |element| hir_scalar_tuple_element?(element) }
+    end
+
+    private def hir_scalar_tuple_element?(type : TypeRef) : Bool
+      case type
+      when TypeRef::BOOL, TypeRef::INT8, TypeRef::INT16, TypeRef::INT32, TypeRef::INT64,
+           TypeRef::UINT8, TypeRef::UINT16, TypeRef::UINT32, TypeRef::UINT64,
+           TypeRef::FLOAT32, TypeRef::FLOAT64, TypeRef::CHAR, TypeRef::SYMBOL
+        true
+      else
+        desc = @module.get_type_descriptor(type)
+        return false unless desc && desc.kind == TypeKind::Primitive && enum_type_ref?(type)
+        case enum_base_type_by_name?(desc.name)
+        when TypeRef::INT8, TypeRef::UINT8,
+             TypeRef::INT16, TypeRef::UINT16,
+             TypeRef::INT32, TypeRef::UINT32,
+             TypeRef::INT64, TypeRef::UINT64
+          true
+        else
+          false
+        end
+      end
+    end
+
     private def hir_tuple_storage_size(element_types : Array(TypeRef)) : Int32
       return 0 if element_types.empty?
 
@@ -68280,7 +68390,9 @@ module Adamas::HIR
       current_max = is_struct ? 0 : 4
       idx = 0
       while idx < ivars.size
-        align = type_alignment(ivars[idx].type, is_c_struct, packed_owner_name)
+        ivar = ivars[idx]
+        align = type_alignment(ivar.type, is_c_struct, packed_owner_name,
+          inline_small_scalar_tuple: ivar.inline_small_scalar_tuple)
         current_max = align if align > current_max
         idx += 1
       end
@@ -157499,6 +157611,7 @@ module Adamas::HIR
             ivars = class_info.ivars
             if idx = ivars.index { |iv| iv.name == name }
               existing = ivars[idx]
+              ivar_layout_recomputed = false
               merged_type = existing.type
               if existing.type == TypeRef::VOID && value_type != TypeRef::VOID
                 merged_type = value_type
@@ -157518,6 +157631,7 @@ module Adamas::HIR
                   updated = class_info.ivars[idx]
                   ivar_type = updated.type
                   ivar_offset = updated.offset
+                  ivar_layout_recomputed = true
                   update_getter_return_types_for_ivar(class_name, name, merged_type)
                 elsif declared_ivar_type?(class_name, name)
                   # Explicitly declared ivar: the annotation is authoritative.
@@ -157527,13 +157641,24 @@ module Adamas::HIR
                   ivar_type = existing.type
                   debug_hook("ivar.union.declared", "class=#{class_name} ivar=#{name} method=#{@current_method || "?"} fn=#{ctx.function.name} keep=#{get_type_name_from_ref(existing.type)} value=#{get_type_name_from_ref(value_type)}")
                 elsif type_size(merged_type) == type_size(existing.type)
+                  is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
+                  inline_tuple = inline_small_scalar_tuple_class_field?(merged_type, class_info.is_struct, is_c_struct)
                   ivars[idx] = IVarInfo.new(
                     name,
                     merged_type,
                     existing.offset,
-                    default_source: existing.default_source
+                    default_source: existing.default_source,
+                    inline_small_scalar_tuple: inline_tuple
                   )
-                  ivar_type = merged_type
+                  if existing.inline_small_scalar_tuple || inline_tuple
+                    class_info = realign_class_info_ivars(class_name, class_info, ivars)
+                    updated = class_info.ivars[idx]
+                    ivar_type = updated.type
+                    ivar_offset = updated.offset
+                    ivar_layout_recomputed = true
+                  else
+                    ivar_type = merged_type
+                  end
                   debug_hook("ivar.union.widen", "class=#{class_name} ivar=#{name} method=#{@current_method || "?"} fn=#{ctx.function.name} from=#{get_type_name_from_ref(existing.type)} to=#{get_type_name_from_ref(merged_type)}")
                 else
                   ivar_type = existing.type
@@ -157542,28 +157667,38 @@ module Adamas::HIR
               else
                 ivar_type = existing.type
               end
-              ivar_offset = existing.offset
+              ivar_offset = existing.offset unless ivar_layout_recomputed
             elsif value_type != TypeRef::VOID
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
-              new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name))
-              ivars << IVarInfo.new(name, value_type, new_offset)
-              new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
-              discovered_info = ClassInfo.new(
-                class_info.name,
-                class_info.type_ref,
-                ivars,
-                class_info.class_vars,
-                new_size,
-                class_info.is_struct,
-                class_info.parent_name
-              )
-              probe_class_info_write("ivar_discovery_assign", class_name, discovered_info)
-              @class_info[class_name] = discovered_info
-              @class_info_by_type_id[class_info.type_ref.id] = @class_info[class_name]
-              bump_class_info_version
-              invalidate_lowered_layout_functions(class_name)
-              ivar_type = value_type
-              ivar_offset = new_offset
+              inline_tuple = inline_small_scalar_tuple_class_field?(value_type, class_info.is_struct, is_c_struct)
+              if inline_tuple
+                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name, inline_small_scalar_tuple: true))
+                ivars << IVarInfo.new(name, value_type, new_offset, inline_small_scalar_tuple: inline_tuple)
+                class_info = realign_class_info_ivars(class_name, class_info, ivars)
+                updated = class_info.ivars[ivars.size - 1]
+                ivar_type = updated.type
+                ivar_offset = updated.offset
+              else
+                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name))
+                ivars << IVarInfo.new(name, value_type, new_offset)
+                new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
+                discovered_info = ClassInfo.new(
+                  class_info.name,
+                  class_info.type_ref,
+                  ivars,
+                  class_info.class_vars,
+                  new_size,
+                  class_info.is_struct,
+                  class_info.parent_name
+                )
+                probe_class_info_write("ivar_discovery_assign", class_name, discovered_info)
+                @class_info[class_name] = discovered_info
+                @class_info_by_type_id[class_info.type_ref.id] = @class_info[class_name]
+                bump_class_info_version
+                invalidate_lowered_layout_functions(class_name)
+                ivar_type = value_type
+                ivar_offset = new_offset
+              end
             end
           end
         end
@@ -159110,6 +159245,7 @@ module Adamas::HIR
             ivars = class_info.ivars
             if idx = ivars.index { |iv| iv.name == name }
               existing = ivars[idx]
+              ivar_layout_recomputed = false
               merged_type = existing.type
               if existing.type == TypeRef::VOID && value_type != TypeRef::VOID
                 merged_type = value_type
@@ -159128,6 +159264,7 @@ module Adamas::HIR
                   updated = class_info.ivars[idx]
                   ivar_type = updated.type
                   ivar_offset = updated.offset
+                  ivar_layout_recomputed = true
                   update_getter_return_types_for_ivar(class_name, name, merged_type)
                 elsif declared_ivar_type?(class_name, name)
                   # Explicitly declared ivar: the annotation is authoritative.
@@ -159137,13 +159274,24 @@ module Adamas::HIR
                   ivar_type = existing.type
                   debug_hook("ivar.union.declared", "class=#{class_name} ivar=#{name} method=#{@current_method || "?"} fn=#{ctx.function.name} keep=#{get_type_name_from_ref(existing.type)} value=#{get_type_name_from_ref(value_type)}")
                 elsif type_size(merged_type) == type_size(existing.type)
+                  is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
+                  inline_tuple = inline_small_scalar_tuple_class_field?(merged_type, class_info.is_struct, is_c_struct)
                   ivars[idx] = IVarInfo.new(
                     name,
                     merged_type,
                     existing.offset,
-                    default_source: existing.default_source
+                    default_source: existing.default_source,
+                    inline_small_scalar_tuple: inline_tuple
                   )
-                  ivar_type = merged_type
+                  if existing.inline_small_scalar_tuple || inline_tuple
+                    class_info = realign_class_info_ivars(class_name, class_info, ivars)
+                    updated = class_info.ivars[idx]
+                    ivar_type = updated.type
+                    ivar_offset = updated.offset
+                    ivar_layout_recomputed = true
+                  else
+                    ivar_type = merged_type
+                  end
                   debug_hook("ivar.union.widen", "class=#{class_name} ivar=#{name} method=#{@current_method || "?"} fn=#{ctx.function.name} from=#{get_type_name_from_ref(existing.type)} to=#{get_type_name_from_ref(merged_type)}")
                 else
                   ivar_type = existing.type
@@ -159152,28 +159300,38 @@ module Adamas::HIR
               else
                 ivar_type = existing.type
               end
-              ivar_offset = existing.offset
+              ivar_offset = existing.offset unless ivar_layout_recomputed
             elsif value_type != TypeRef::VOID
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
-              new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name))
-              ivars << IVarInfo.new(name, value_type, new_offset)
-              new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
-              discovered_info = ClassInfo.new(
-                class_info.name,
-                class_info.type_ref,
-                ivars,
-                class_info.class_vars,
-                new_size,
-                class_info.is_struct,
-                class_info.parent_name
-              )
-              probe_class_info_write("ivar_discovery_assign", class_name, discovered_info)
-              @class_info[class_name] = discovered_info
-              @class_info_by_type_id[class_info.type_ref.id] = @class_info[class_name]
-              bump_class_info_version
-              invalidate_lowered_layout_functions(class_name)
-              ivar_type = value_type
-              ivar_offset = new_offset
+              inline_tuple = inline_small_scalar_tuple_class_field?(value_type, class_info.is_struct, is_c_struct)
+              if inline_tuple
+                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name, inline_small_scalar_tuple: true))
+                ivars << IVarInfo.new(name, value_type, new_offset, inline_small_scalar_tuple: inline_tuple)
+                class_info = realign_class_info_ivars(class_name, class_info, ivars)
+                updated = class_info.ivars[ivars.size - 1]
+                ivar_type = updated.type
+                ivar_offset = updated.offset
+              else
+                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name))
+                ivars << IVarInfo.new(name, value_type, new_offset)
+                new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
+                discovered_info = ClassInfo.new(
+                  class_info.name,
+                  class_info.type_ref,
+                  ivars,
+                  class_info.class_vars,
+                  new_size,
+                  class_info.is_struct,
+                  class_info.parent_name
+                )
+                probe_class_info_write("ivar_discovery_assign", class_name, discovered_info)
+                @class_info[class_name] = discovered_info
+                @class_info_by_type_id[class_info.type_ref.id] = @class_info[class_name]
+                bump_class_info_version
+                invalidate_lowered_layout_functions(class_name)
+                ivar_type = value_type
+                ivar_offset = new_offset
+              end
             end
           end
         end
