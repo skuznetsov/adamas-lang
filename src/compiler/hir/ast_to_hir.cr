@@ -99429,14 +99429,8 @@ module Adamas::HIR
               # Floats stringify through stdlib Float#to_s (shortest round-trip,
               # Crystal formatting); the backend's printf-%g fallback is only
               # for no-prelude programs.
-              to_s_name = resolve_method_call(ctx, val_id, "to_s", [] of TypeRef, false)
-              if to_s_name && !to_s_name.empty?
-                remember_callsite_arg_types(to_s_name, [] of TypeRef)
-                lower_function_if_needed(to_s_name) unless function_state(to_s_name).completed?
-                to_s_call = Call.with_receiver(ctx.next_id, TypeRef::STRING, val_id, to_s_name, [] of ValueId)
-                ctx.emit(to_s_call)
-                ctx.register_type(to_s_call.id, TypeRef::STRING)
-                val_id = to_s_call.id
+              if to_s_id = lower_interpolation_to_s(ctx, val_id, val_type)
+                val_id = to_s_id
               end
             elsif val_type.id >= TypeRef::FIRST_USER_TYPE && !is_union_type?(val_type)
               # Type literals (from .class) are nil pointers at runtime — convert
@@ -99459,14 +99453,8 @@ module Adamas::HIR
               # the LLVM backend's union payload extraction.
               type_name = get_type_name_from_ref(val_type)
               unless @enum_info.try(&.has_key?(type_name))
-                to_s_name = resolve_method_call(ctx, val_id, "to_s", [] of TypeRef, false)
-                if to_s_name && !to_s_name.empty?
-                  remember_callsite_arg_types(to_s_name, [] of TypeRef)
-                  lower_function_if_needed(to_s_name) unless function_state(to_s_name).completed?
-                  to_s_call = Call.with_receiver(ctx.next_id, TypeRef::STRING, val_id, to_s_name, [] of ValueId)
-                  ctx.emit(to_s_call)
-                  ctx.register_type(to_s_call.id, TypeRef::STRING)
-                  val_id = to_s_call.id
+                if to_s_id = lower_interpolation_to_s(ctx, val_id, val_type)
+                  val_id = to_s_id
                 end
               end
             end
@@ -149880,6 +149868,28 @@ module Adamas::HIR
         receiver_name = "#{receiver_name}$#{suffix}"
       end
       receiver_name
+    end
+
+    # `"#{x}"` stringifies through `x.to_s`, so it must call the same target
+    # as that parenless member access, including its receiver
+    # monomorphization: the owner re-own below needs the concrete ClassInfo,
+    # which a literal (`a = [1, 2]`) does not register on its own. The
+    # resolver's key can be the shared Int/Float template or the shared
+    # `Object#to_s` wrapper, whose body types `self` as Object and
+    # redispatches `to_s(io)` without the receiver's owner (`[1, 2]` printed
+    # as `#<Array(Int32):0x...>`).
+    private def lower_interpolation_to_s(ctx : LoweringContext, val_id : ValueId, val_type : TypeRef) : ValueId?
+      ensure_monomorphized_type(val_type)
+      to_s_name = resolve_method_call(ctx, val_id, "to_s", [] of TypeRef, false)
+      return nil if to_s_name.empty?
+      to_s_name = selected_primitive_member_access_target(to_s_name, val_type)
+      to_s_name = selected_inherited_receiver_member_access_target(to_s_name, val_type)
+      remember_callsite_arg_types(to_s_name, [] of TypeRef)
+      lower_function_if_needed(to_s_name) unless function_state(to_s_name).completed?
+      to_s_call = Call.with_receiver(ctx.next_id, TypeRef::STRING, val_id, to_s_name, [] of ValueId)
+      ctx.emit(to_s_call)
+      ctx.register_type(to_s_call.id, TypeRef::STRING)
+      to_s_call.id
     end
 
     private def selected_member_access_return_type(name : String, receiver_type : TypeRef) : TypeRef
