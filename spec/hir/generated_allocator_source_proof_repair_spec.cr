@@ -16,6 +16,10 @@ class Adamas::HIR::AstToHir
   def __test_repair_stale_call_return_types : Nil
     repair_stale_call_return_types
   end
+
+  def __test_normal_exit_target(caller : Function, call : Call) : Function?
+    normal_exit_call_target(caller, call)
+  end
 end
 
 private ALLOCATOR_SOURCE = <<-CRYSTAL
@@ -97,6 +101,11 @@ describe "generated allocator source proof after call result repair" do
     allocator = allocator_proof_function(converter)
     initializer_call = allocator_initializer_call(allocator)
     name = allocator.name
+    main = converter.module.function_by_name("__adamas_main").not_nil!
+    outer_call = main.blocks.flat_map(&.instructions)
+      .compact_map(&.as?(Adamas::HIR::Call))
+      .find { |call| call.method_name == name }.not_nil!
+    converter.__test_normal_exit_target(main, outer_call).should be(allocator)
 
     converter.__test_generated_allocator_source_accepts?(
       name,
@@ -131,6 +140,7 @@ describe "generated allocator source proof after call result repair" do
     )
     allocator.body_revision.should_not eq(original_revision)
     converter.__test_generated_allocator_source_accepts?(name, [Adamas::HIR::TypeRef::INT32]).should be_false
+    converter.__test_normal_exit_target(main, outer_call).should be_nil
 
     index = body.instructions.index { |instruction| instruction.id == initializer_call.id }
     index.should_not be_nil
@@ -144,11 +154,34 @@ describe "generated allocator source proof after call result repair" do
       current_call.virtual,
     )
     body.replace(index.not_nil!, void_call)
-    converter.__test_repair_stale_call_return_types
+    expect_raises(Adamas::HIR::LoweringError, /generated allocator initializer lost its selected source or ABI/) do
+      converter.__test_repair_stale_call_return_types
+    end
 
-    repaired_call = allocator_initializer_call(allocator)
-    repaired_call.type.should eq(Adamas::HIR::TypeRef::BOOL)
+    allocator_initializer_call(allocator).type.should eq(Adamas::HIR::TypeRef::VOID)
     converter.__test_generated_allocator_source_accepts?(name, [Adamas::HIR::TypeRef::INT32]).should be_false
     converter.__test_generated_allocator_source_stamp(name).not_nil![0].should_not eq(allocator.body_revision)
+  end
+
+  it "does not follow a replacement initializer through an older allocator receipt" do
+    converter = lower_allocator_proof_fixture
+    allocator = allocator_proof_function(converter)
+    call = allocator_initializer_call(allocator)
+    original = converter.module.function_by_name(call.method_name).not_nil!
+    converter.__test_normal_exit_target(allocator, call).should be(original)
+
+    converter.module.remove_function(original.name).should be_true
+    replacement = converter.module.create_function(original.name, original.return_type)
+    original.params.each do |param|
+      replacement.add_param(param.name, param.type, param.is_block)
+    end
+    replacement.source_return_definition_id = original.source_return_definition_id
+    replacement.source_return_arena_key = original.source_return_arena_key
+    entry = replacement.get_block(replacement.entry_block)
+    literal = Adamas::HIR::Literal.new(replacement.next_value_id, replacement.return_type, true)
+    entry.add(literal)
+    entry.terminator = Adamas::HIR::Return.new(literal.id)
+
+    converter.__test_normal_exit_target(allocator, call).should be_nil
   end
 end

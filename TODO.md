@@ -1,5 +1,19 @@
 ### Recursive source result replay
 
+- [x] Prove a path through a generated allocator using its current checked
+  call and the exact initializer receipt. The allocator has no source Def
+  or arena. Reject stale allocator layouts and a replaced initializer even
+  when the replacement keeps the same signature and source stamps.
+  `generated_allocator_normal_exit_repro.sh` fails on the parent and matches
+  Crystal 1.22.3 in eager and lazy HIR. The reachable missing-method case
+  is rejected and 24 focused HIR specs pass.
+- [ ] Fresh S1-to-S2 at source seal
+  `da8422d191190318e96c6dd80b010e910962cbfd8091aa682000c95c7ee329f6`
+  still stops at the pending result in `CLI#run_check` on installed 1.22.3
+  (219s) and bundled 1.18.2 (216s), without emitting S2. A smaller
+  `SymbolCollector` compile traces through the allocator and stops at
+  the generated class-variable initializer for `Crystal::Hasher@@seed`.
+
 - [x] Preserve the exact inherited nilary source binding when demanding a
   result for a concrete member projection with no physical Def. Replay the
   original zero-argument call and suspend its consumer until the selected

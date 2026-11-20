@@ -119869,6 +119869,23 @@ module Adamas::HIR
       return if call.virtual || call.has_block? || noreturn_type?(call.type)
       name = call.method_name
       target = @module.function_by_name(name) || return
+      # A synthesized allocator has no Def/Arena of its own. Follow its
+      # current body through the checked call, including any initializer.
+      if allocator = @generated_allocator_calls[{caller, call.id}]?
+        return unless settled_force_lower_result?(name) && !noreturn_type?(target.return_type)
+        begin
+          validate_generated_allocator_call_contract!(caller, call, allocator)
+        rescue LoweringError
+          return
+        end
+        return target
+      end
+      if (initializer = @generated_allocator_layout_recipes[caller.name]?.try(&.initializer_call)) &&
+         initializer.id == call.id
+        return unless generated_allocator_initializer_call_matches?(
+          caller, call, initializer, require_settled_result: true,
+        )
+      end
       definition = @function_defs[name]?
       arena = @function_def_arenas[name]?
       if definition.nil? && arena.nil? && checked_field_reader_body?(caller, call, target)
