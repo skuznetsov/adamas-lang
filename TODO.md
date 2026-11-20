@@ -28880,6 +28880,12 @@ changes. No stdlib edits.
   Source seal `0586c68b42389811b99f64574765c5f4d0062cee6ac75a18dd7f67386c96bd9f`.
   The older C-struct array regression hits the same compile timeout on
   the baseline and candidate. Its native assertion remains unverified.
+- [x] Use the native 32-bit Symbol carrier for class fields and aggregate
+  elements. The no-prelude size and prelude field offsets and native reads
+  agree with Crystal 1.22.3. The Symbol string-conversion regression passes.
+- Fresh S1 → S2 with installed stdlib 1.22.3 (232.97s) and bundled 1.18.2
+  (228.90s) stops at the existing `CLI#run_check` pending result. Source
+  seal `65bfdb1551cfd069bff0b6ad27f6775810ddc90a00181025f549b946e358d0e4`.
 - [ ] Keep the statically selected virtual self owner on the dispatch arm.
   With `Probe#bytes = instance_sizeof(self)`, a concrete child adds eight
   bytes, while `child.as(Probe).bytes` must use the virtual base's layout.

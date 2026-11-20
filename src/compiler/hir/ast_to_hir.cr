@@ -67043,7 +67043,7 @@ module Adamas::HIR
         1
       when TypeRef::INT16, TypeRef::UINT16
         2
-      when TypeRef::INT32, TypeRef::UINT32, TypeRef::FLOAT32
+      when TypeRef::INT32, TypeRef::UINT32, TypeRef::FLOAT32, TypeRef::SYMBOL
         4
       when TypeRef::CHAR
         c_context ? 1 : 4 # C char = 1 byte, Crystal Char = 4 bytes
@@ -67504,7 +67504,7 @@ module Adamas::HIR
         1
       when TypeRef::INT16, TypeRef::UINT16
         2
-      when TypeRef::INT32, TypeRef::UINT32, TypeRef::FLOAT32
+      when TypeRef::INT32, TypeRef::UINT32, TypeRef::FLOAT32, TypeRef::SYMBOL
         4
       when TypeRef::CHAR
         c_context ? 1 : 4
@@ -140776,7 +140776,7 @@ module Adamas::HIR
       when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8 then return 1
       when TypeRef::INT16, TypeRef::UINT16              then return 2
       when TypeRef::INT32, TypeRef::UINT32,
-           TypeRef::FLOAT32, TypeRef::CHAR then return 4
+           TypeRef::FLOAT32, TypeRef::CHAR, TypeRef::SYMBOL then return 4
       when TypeRef::INT64, TypeRef::UINT64,
            TypeRef::FLOAT64 then return 8
       end
@@ -140812,7 +140812,7 @@ module Adamas::HIR
       when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8 then return 1
       when TypeRef::INT16, TypeRef::UINT16              then return 2
       when TypeRef::INT32, TypeRef::UINT32,
-           TypeRef::FLOAT32, TypeRef::CHAR then return 4
+           TypeRef::FLOAT32, TypeRef::CHAR, TypeRef::SYMBOL then return 4
       when TypeRef::INT64, TypeRef::UINT64,
            TypeRef::FLOAT64 then return 8
       end
