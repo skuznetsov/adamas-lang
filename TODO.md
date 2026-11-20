@@ -29028,3 +29028,19 @@ changes. No stdlib edits.
   `IO::ARGF#read(Slice(UInt8))` virtual target error on the previous S1
   and the candidate S1. It passes the preceding no-prelude geometry
   checks with both compilers.
+
+### Braced tuple type names (2026-11-20)
+
+- [x] Keep namespace separators inside braced tuple types out of the generic
+  name repair. With a generic `H` in scope, the previous S1 rewrites
+  `{Carrier::Handle, Bool}` and reports an undefined constant. The differential
+  fixture checks the braced and explicit tuple values and a mismatched
+  return annotation against Crystal 1.22.3 in lazy and eager HIR.
+- [ ] Qualify the separate runtime behavior of a braced NamedTuple return
+  annotation and of tuple values nested in a generic receiver. Both
+  controls also fail on the previous S1 when the generic prefix collision
+  is absent. The explicit NamedTuple annotation passes.
+- S1 → S2 at source seal
+  `a0d690ecd414729c25936650487f6a3a64154f584b8eac86b3c36259e47b1434`
+  reaches the existing pending `CLI#run_check` result on installed 1.22.3
+  (201.62s) and bundled 1.18.2 (211.78s). Neither run produces S2.

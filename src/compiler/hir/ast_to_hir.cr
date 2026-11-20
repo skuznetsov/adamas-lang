@@ -166707,11 +166707,10 @@ module Adamas::HIR
       return name if name.includes?('(')
       return name unless name.includes?(',')
       return name if name.includes?("->")
-      # `Foo::{A, B}` is not a generic instantiation. It represents a tuple
-      # literal in a namespace (used by some internal type printers). Don't
-      # rewrite it into `Foo({A, B})` because that collapses arity and can
-      # trigger invalid monomorphization like `Hash(Tuple(K, V))`.
-      return name if name.includes?("::{")
+      # A tuple literal can be a union member or a namespaced type. The
+      # generic-name repair must not search inside its braces for a prefix:
+      # "{Carrier::Handle, Bool}" would misread Handle as a generic H.
+      return name if name.includes?('{')
 
       # Handle "Tuple::String, String" (generic base + "::" + args).
       if idx = name.rindex("::")
