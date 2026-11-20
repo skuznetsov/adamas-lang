@@ -3827,24 +3827,53 @@ module Adamas
         @mir_module.refresh_union_storage_kinds
       end
 
-      # Register enum types so the LLVM backend maps them to i32 instead of ptr.
-      # Enums in Crystal are integer types (i32 by default).
-      def register_enum_types(enum_names : ::Set(String), type_descriptors : ::Array(Adamas::HIR::TypeDescriptor))
+      # Register nominal enum types with their declared integer carrier. Enum
+      # values keep a distinct MIR identity, but their scalar ABI follows the
+      # exact base type.
+      # Compatibility entry point for direct MIR builders that synthesize enum
+      # descriptors without an HIR enum declaration sidecar. Source compilation
+      # uses the overload below and always supplies the exact declaration.
+      def register_enum_types(
+        enum_names : ::Set(String),
+        type_descriptors : ::Array(Adamas::HIR::TypeDescriptor),
+      )
+        default_bases = {} of String => Adamas::HIR::TypeRef
+        enum_names.each { |name| default_bases[name] = Adamas::HIR::TypeRef::INT32 }
+        register_enum_types(enum_names, default_bases, type_descriptors)
+      end
+
+      def register_enum_types(
+        enum_names : ::Set(String),
+        enum_base_types : ::Hash(String, Adamas::HIR::TypeRef),
+        type_descriptors : ::Array(Adamas::HIR::TypeDescriptor),
+      )
         idx = 0
         while idx < type_descriptors.size
           desc = type_descriptors.unsafe_fetch(idx)
           if enum_names.includes?(desc.name)
             hir_ref = Adamas::HIR::TypeRef.new(Adamas::HIR::TypeRef::FIRST_USER_TYPE + idx.to_u32)
             mir_ref = convert_type(hir_ref)
-            unless @mir_module.type_registry.get(mir_ref)
-              @mir_module.type_registry.create_type_with_id(
-                mir_ref.id,
-                TypeKind::Enum,
-                desc.name,
-                4_u64, # i32 size
-                4_u32  # i32 alignment
-              )
-            end
+            base_hir_ref = enum_base_types[desc.name]? ||
+                           raise "enum base type is not registered: #{desc.name}"
+            base_mir_ref = convert_type(base_hir_ref)
+            base_type = @mir_module.type_registry.get(base_mir_ref)
+            raise "enum base type is not registered: #{desc.name}" unless base_type
+
+            enum_type = @mir_module.type_registry.get(mir_ref) ||
+                        @mir_module.type_registry.create_type_with_id(
+                          mir_ref.id,
+                          TypeKind::Enum,
+                          desc.name,
+                          base_type.size,
+                          base_type.alignment
+                        )
+            # Union registration can seed a temporary Struct at this TypeRef
+            # before enum registration. Canonicalize that existing slot too.
+            enum_type.kind = TypeKind::Enum
+            enum_type.name = desc.name
+            enum_type.size = base_type.size
+            enum_type.alignment = base_type.alignment
+            enum_type.enum_base_kind = base_type.kind
           end
           idx += 1
         end
@@ -7004,8 +7033,9 @@ module Adamas
         # Atomic::Ops primitives: lower @[Primitive] class methods on Atomic::Ops to
         # MIR atomic instructions. The macro `Atomic#add` etc. expands to
         # `Ops.atomicrmw(:add, pointerof(@value), val, :seq_cst, false)`. HIR-level
-        # symbol→enum conversion turns the symbols into i32 LLVM enum values, which
-        # we decode here to pick the right MIR op/ordering.
+        # symbol→enum conversion turns the symbols into the declared integer
+        # carriers (Int32 for these default-backed LLVM enums), which we decode
+        # here to pick the right MIR op/ordering.
         if ops_method = atomic_ops_operation
           case ops_method
           when "atomicrmw"
@@ -10383,10 +10413,10 @@ module Adamas
           end
         end
 
-        # Enum → integer: V2 registers UInt8-backed enums as Struct in HIR, but MIR
-        # correctly identifies them as TypeKind::Enum stored as i32. Without this
-        # check, the fall-through Bitcast path emits ptrtoint ptr→i8 which truncates
-        # 64-bit pointers to 1 byte.
+        # Enum → integer: HIR keeps enum declarations nominal as Structs while
+        # MIR identifies them as TypeKind::Enum with the declared carrier width.
+        # Use an integer conversion here before the generic struct bitcast path,
+        # which treats its input as a pointer.
         if src_hir_type.id >= HIR::TypeRef::FIRST_USER_TYPE
           if mir_type = @mir_module.type_registry.get(src_type)
             if mir_type.kind.enum?
@@ -10400,12 +10430,13 @@ module Adamas
                           false
                         end
               if dst_int
-                enum_size = mir_type.size > 0 ? mir_type.size.to_i32 : 4
+                enum_size = mir_type.size.to_i32
+                raise "MIR enum has no registered carrier size: #{mir_type.name}" if enum_size <= 0
                 dst_size = type_size(dst_hir_type)
                 kind = if dst_size < enum_size
                          CastKind::Trunc
                        elsif dst_size > enum_size
-                         CastKind::ZExt
+                         mir_type.signed? ? CastKind::SExt : CastKind::ZExt
                        else
                          CastKind::Bitcast
                        end
@@ -10429,10 +10460,12 @@ module Adamas
                           false
                         end
               if src_int
-                enum_size = mir_type.size > 0 ? mir_type.size.to_i32 : 4
+                enum_size = mir_type.size.to_i32
+                raise "MIR enum has no registered carrier size: #{mir_type.name}" if enum_size <= 0
                 src_size = type_size(src_hir_type)
                 kind = if src_size < enum_size
-                         CastKind::ZExt
+                         src_mir_type = @mir_module.type_registry.get(src_type)
+                         (src_mir_type.try(&.signed?) || false) ? CastKind::SExt : CastKind::ZExt
                        elsif src_size > enum_size
                          CastKind::Trunc
                        else

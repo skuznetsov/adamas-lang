@@ -255,6 +255,11 @@ module Adamas::MIR
     # from the ordinary pointer-carrier struct representation.
     property is_lib_struct : Bool = false
 
+    # Exact integer representation declared by an enum. The enum keeps its
+    # nominal TypeKind::Enum identity, while size/alignment and integer
+    # conversions follow this carrier kind.
+    property enum_base_kind : TypeKind? = nil
+
     # Fixed container-element ABI label (ContainerElemRepr), set ONCE during
     # HIR→MIR after the registry/sizes/fields have settled. Unlike `inline_value?`
     # this CANNOT be a lazy self-memo: classifying it needs the TypeRegistry (to
@@ -319,7 +324,11 @@ module Adamas::MIR
     end
 
     def signed? : Bool
-      @kind.signed_integer?
+      if @kind.enum?
+        @enum_base_kind.try(&.signed_integer?) || false
+      else
+        @kind.signed_integer?
+      end
     end
 
     def add_field(name : String, type_ref : TypeRef, offset : UInt32, flags : UInt32 = 0_u32)
@@ -2822,8 +2831,9 @@ module Adamas::MIR
 
     # Resolve a ValueId to its integer constant value if it was produced by a
     # Constant instruction. Returns nil for non-constant values. Used by atomic
-    # primitive lowering to extract LLVM enum values (op, ordering) from i32
-    # literals produced by HIR-level symbol→enum conversion.
+    # primitive lowering to extract LLVM enum values (op, ordering) from their
+    # integer carrier literals (Int32 for these default-backed enums) produced
+    # by HIR-level symbol→enum conversion.
     def find_constant_int(id : ValueId) : Int64?
       @function.blocks.each do |blk|
         blk.instructions.each do |inst|

@@ -82,5 +82,5 @@ pointers to read the primitive value, it crashes (null deref at address 0x0).
 ## Risk Mitigation
 - C structs (@lib_structs) are ALREADY inline — don't change
 - Reference types (classes) keep their pointer semantics — don't change
-- Enums keep their i32 semantics — don't change
+- Enums use their declared integer base type for scalar width and signedness; this struct-inlining plan does not change that contract.
 - Start with Phase 1 (type mapper) and run tests before continuing

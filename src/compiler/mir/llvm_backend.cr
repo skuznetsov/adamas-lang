@@ -343,8 +343,21 @@ module Adamas::MIR
         # Treating them as `[0 x elem]` only works for synthetic buffer math and
         # breaks globals/signatures such as `@@skip = [] of String`.
         "ptr"
-      when .enum?                       then "i32"
+      when .enum?                       then llvm_type_for_enum(type)
       else                                   "ptr"
+      end
+    end
+
+    private def llvm_type_for_enum(type : Type) : String
+      base_kind = type.enum_base_kind || raise "MIR enum has no declared integer base: #{type.name}"
+      case base_kind
+      when .int8?, .u_int8?       then "i8"
+      when .int16?, .u_int16?    then "i16"
+      when .int32?, .u_int32?    then "i32"
+      when .int64?, .u_int64?    then "i64"
+      when .int128?, .u_int128?  then "i128"
+      else
+        raise "MIR enum base is not an integer type: #{type.name} (#{base_kind})"
       end
     end
 
@@ -1817,7 +1830,7 @@ module Adamas::MIR
                      elsif type.kind == TypeKind::Char
                        "DW_ATE_UTF"
                      elsif type.kind.integer? || type.kind == TypeKind::Enum
-                       type.kind.signed_integer? ? "DW_ATE_signed" : "DW_ATE_unsigned"
+                       type.signed? ? "DW_ATE_signed" : "DW_ATE_unsigned"
                      else
                        "DW_ATE_unsigned"
                      end
@@ -2777,6 +2790,12 @@ module Adamas::MIR
     end
 
     private def unsigned_type_ref?(type_ref : TypeRef) : Bool
+      if type = @module.type_registry.get(type_ref)
+        # Enums retain a nominal TypeRef but inherit integer signedness from
+        # their declared carrier. Keep every generic numeric path that asks
+        # this helper aligned with the enum scalar ABI.
+        return !type.signed? if type.kind.enum?
+      end
       type_ref == TypeRef::UINT8 ||
         type_ref == TypeRef::UINT16 ||
         type_ref == TypeRef::UINT32 ||
@@ -12178,7 +12197,7 @@ module Adamas::MIR
               emit_direct_integer_key_hash_override(
                 mangled,
                 key_llvm_type,
-                signed: key_type.kind.signed_integer?,
+                signed: key_type.signed?,
                 note: "direct integer hash override (type-driven bypass vdispatch)"
               )
               return true
@@ -12202,7 +12221,7 @@ module Adamas::MIR
               emit_direct_integer_key_hash_override(
                 mangled,
                 key_llvm_type,
-                signed: true,
+                signed: key_type.signed?,
                 note: "direct enum hash override (type-driven bypass vdispatch)"
               )
               return true
@@ -12232,7 +12251,8 @@ module Adamas::MIR
               else
                 key_bits = key_llvm_type[1..].to_i? || 32
                 if key_bits < 64
-                  emit_raw "  %key64 = sext #{key_llvm_type} %key to i64\n"
+                  cast_op = key_type.signed? ? "sext" : "zext"
+                  emit_raw "  %key64 = #{cast_op} #{key_llvm_type} %key to i64\n"
                 elsif key_bits > 64
                   emit_raw "  %key64 = trunc #{key_llvm_type} %key to i64\n"
                 else
@@ -21372,7 +21392,7 @@ module Adamas::MIR
         if dst_bits < src_bits
           op = "trunc"
         else
-          signed_src = @module.type_registry.get(src_type_ref).try(&.kind).try(&.signed_integer?) || false
+          signed_src = @module.type_registry.get(src_type_ref).try(&.signed?) || false
           op = signed_src ? "sext" : "zext"
         end
       end
@@ -21400,7 +21420,7 @@ module Adamas::MIR
               if dst_bits < src_bits
                 op = "trunc"
               elsif dst_bits > src_bits
-                signed_src = @module.type_registry.get(src_type_ref).try(&.kind).try(&.signed_integer?) || false
+                signed_src = @module.type_registry.get(src_type_ref).try(&.signed?) || false
                 op = signed_src ? "sext" : "zext"
               else
                 op = "bitcast"
@@ -21412,8 +21432,8 @@ module Adamas::MIR
             op = "bitcast"
           end
         elsif is_src_float && is_dst_int
-          dst_kind = @module.type_registry.get(inst.type).try(&.kind)
-          dst_unsigned = dst_kind && dst_kind.integer? && !dst_kind.signed_integer?
+          dst_mir_type = @module.type_registry.get(inst.type)
+          dst_unsigned = dst_mir_type && (dst_mir_type.kind.integer? || dst_mir_type.kind.enum?) && !dst_mir_type.signed?
           op = dst_unsigned ? "fptoui" : "fptosi"
         elsif src_type == "void"
           op = "bitcast"
@@ -21430,7 +21450,7 @@ module Adamas::MIR
             if dst_bits < src_bits
               op = "trunc"
             elsif dst_bits > src_bits
-              signed_src = @module.type_registry.get(src_type_ref).try(&.kind).try(&.signed_integer?) || false
+              signed_src = @module.type_registry.get(src_type_ref).try(&.signed?) || false
               op = signed_src ? "sext" : "zext"
             else
               op = "bitcast"
@@ -21451,8 +21471,8 @@ module Adamas::MIR
         needs_numeric = op == "trunc"
         needs_numeric ||= dst_bits && dst_bits != src_bits
         if needs_numeric
-          dst_kind = @module.type_registry.get(inst.type).try(&.kind)
-          dst_unsigned = dst_kind && dst_kind.integer? && !dst_kind.signed_integer?
+          dst_mir_type = @module.type_registry.get(inst.type)
+          dst_unsigned = dst_mir_type && (dst_mir_type.kind.integer? || dst_mir_type.kind.enum?) && !dst_mir_type.signed?
           op = dst_unsigned ? "fptoui" : "fptosi"
         else
           op = "bitcast"
@@ -21470,7 +21490,7 @@ module Adamas::MIR
         needs_numeric = op == "trunc"
         needs_numeric ||= src_bits && src_bits != dst_bits
         if needs_numeric
-          signed_src = @module.type_registry.get(src_type_ref).try(&.kind).try(&.signed_integer?) || false
+          signed_src = @module.type_registry.get(src_type_ref).try(&.signed?) || false
           op = signed_src ? "sitofp" : "uitofp"
         end
       end
@@ -27935,6 +27955,14 @@ module Adamas::MIR
           next
         end
 
+        # Keep enum stringification tied to its declared carrier. Narrow signed
+        # enums need sign extension; UInt32/UInt64 carriers need the unsigned
+        # runtime helper to preserve their full payload.
+        if part_type && (enum_type = @module.type_registry.get(part_type)) && enum_type.kind.enum?
+          string_parts << interpolation_enum_to_string(enum_type, part_ref, part_id, base_name, idx, part_llvm_type_check)
+          next
+        end
+
         # Check if part is already a string (ptr type from string literal)
         if part_type == TypeRef::STRING || part_type == TypeRef::POINTER || part_type.nil?
           string_parts << part_ref
@@ -28278,6 +28306,42 @@ module Adamas::MIR
       else
         part_ref
       end
+    end
+
+    private def interpolation_enum_to_string(
+      enum_type : Type,
+      value : String,
+      value_id : ValueId,
+      base_name : String,
+      idx : Int32,
+      llvm_type_hint : String?,
+    ) : String
+      llvm_type = llvm_type_hint || @type_mapper.llvm_type(TypeRef.new(enum_type.id))
+      result = "%#{base_name}.conv#{idx}"
+      case llvm_type
+      when "i8", "i16"
+        int_arg = interpolation_i32_arg(value, value_id, base_name, idx, llvm_type, signed: enum_type.signed?)
+        emit "#{result} = call ptr @__adamas_int_to_string(i32 #{int_arg})"
+      when "i32"
+        if enum_type.signed?
+          int_arg = interpolation_i32_arg(value, value_id, base_name, idx, llvm_type, signed: true)
+          emit "#{result} = call ptr @__adamas_int_to_string(i32 #{int_arg})"
+        else
+          int_arg = interpolation_i32_arg(value, value_id, base_name, idx, llvm_type, signed: false)
+          emit "%#{base_name}.ext#{idx} = zext i32 #{int_arg} to i64"
+          emit "#{result} = call ptr @__adamas_uint64_to_string(i64 %#{base_name}.ext#{idx})"
+        end
+      when "i64"
+        helper = enum_type.signed? ? "__adamas_int64_to_string" : "__adamas_uint64_to_string"
+        emit "#{result} = call ptr @#{helper}(i64 #{value})"
+      when "i128"
+        emit "%#{base_name}.trunc#{idx} = trunc i128 #{value} to i64"
+        helper = enum_type.signed? ? "__adamas_int64_to_string" : "__adamas_uint64_to_string"
+        emit "#{result} = call ptr @#{helper}(i64 %#{base_name}.trunc#{idx})"
+      else
+        raise "unsupported enum interpolation carrier #{llvm_type} for #{enum_type.name}"
+      end
+      result
     end
 
     # ═══════════════════════════════════════════════════════════════════════════

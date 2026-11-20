@@ -3538,6 +3538,13 @@ module Adamas::HIR
       end
     end
 
+    # The nominal enum type is distinct from the integer carrier used to store
+    # it. MIR registration consumes this exact declaration metadata for scalar
+    # width, alignment, and signedness.
+    def enum_base_types : Hash(String, TypeRef)
+      @enum_base_types.try(&.dup) || {} of String => TypeRef
+    end
+
     # Exact registered function definitions whose return value is a type
     # literal. The mangled name is part of the key because one source DefNode
     # and arena can be registered under multiple concrete owner contexts.
@@ -55748,8 +55755,8 @@ module Adamas::HIR
       end
     end
 
-    # An enum is an i32-backed value type. Comparisons (`==`/`!=`) must lower to an
-    # integer BinaryOp, not a method dispatch that treats the value as a reference.
+    # An enum is an integer-backed value type. Comparisons (`==`/`!=`) must lower
+    # to an integer BinaryOp, not a method dispatch that treats the value as a reference.
     # HIR registers enums as Struct (no TypeKind::Enum), so detect via the enum table.
     private def enum_type_ref?(type : TypeRef) : Bool
       return false if type == TypeRef::VOID || type == TypeRef::NIL
@@ -67216,6 +67223,9 @@ module Adamas::HIR
       when TypeRef::VOID, TypeRef::NIL
         0 # Nil/Void has no storage size
       else
+        if enum_base = enum_base_type_for_ref(type)
+          return type_size(enum_base, c_context)
+        end
         # The append-only descriptor sidecar is authoritative during bootstrap:
         # generated stage2 can return a stale/corrupt large-record value from
         # the legacy Hash even when its key lookup succeeds. Read the newest
@@ -67384,6 +67394,10 @@ module Adamas::HIR
         return 0
       end
 
+      if enum_base = enum_base_type_for_ref(type)
+        return container_element_storage_size(enum_base)
+      end
+
       type_name = get_type_name_from_ref(type)
       if desc = @module.get_type_descriptor(type)
         case desc.kind
@@ -67450,8 +67464,11 @@ module Adamas::HIR
           true
         else
           if ed = @module.get_type_descriptor(et)
-            # Enums register as Primitive descriptors; nested tuples recurse.
-            ed.kind == TypeKind::Primitive || hir_primitive_tuple_type?(et)
+            # Enum identity lives in the sidecar while the descriptor remains
+            # nominal (Struct); its integer carrier still makes it a scalar
+            # tuple leaf.
+            enum_base_type_for_ref(et) != nil ||
+              ed.kind == TypeKind::Primitive || hir_primitive_tuple_type?(et)
           else
             false
           end
@@ -67677,6 +67694,9 @@ module Adamas::HIR
       when TypeRef::VOID, TypeRef::NIL
         1 # Zero-sized types have minimal alignment
       else
+        if enum_base = enum_base_type_for_ref(type)
+          return type_alignment(enum_base, c_context)
+        end
         if desc = @module.get_type_descriptor(type)
           if desc.kind == TypeKind::Tuple || desc.kind == TypeKind::NamedTuple
             tuple_size = hir_tuple_storage_size(desc.type_params)
@@ -100248,7 +100268,7 @@ module Adamas::HIR
                    end
 
       # Create AddressOf instruction — use typed pointer when operand type is known.
-      operand_type = ctx.type_of(operand_id)
+      operand_type = typeof_local_type_for_value(ctx, operand_id, ctx.type_of(operand_id))
       addr_type = TypeRef::POINTER
       unless operand_type.null_ptr? || operand_type == TypeRef::VOID
         addr_type = pointer_type_ref_for_element(operand_type)
@@ -104330,7 +104350,7 @@ module Adamas::HIR
               is_ne = (op_str == "!=")
 
               # For numeric primitives, use BinaryOp; for others (String etc), use method call.
-              # Enums are i32-backed value types: compare them with BinaryOp too. Otherwise
+              # Enums are integer-backed value types: compare them with BinaryOp too. Otherwise
               # the method-call path lowers the unwrapped enum payload as a REFERENCE — it
               # emits `Object#==/#!=` on `inttoptr(value)` (pointer identity) instead of an
               # integer compare, which silently inverts the result. That mis-lexed `def %(x)`:
@@ -133797,7 +133817,7 @@ module Adamas::HIR
             end
             if non_nil_type && non_nil_vid >= 0
               is_eq_or_ne = (method_name == "==" || method_name == "===" || method_name == "!=")
-              # Enums are i32-backed: compare the unwrapped payload with an integer compare, as
+              # Enums are integer-backed: compare the unwrapped payload with an integer compare, as
               # lower_binary does (method dispatch would compare it as a reference).
               use_primitive = numeric_primitive?(non_nil_type) || (enum_type_ref?(non_nil_type) && is_eq_or_ne)
               bin_op = binary_op_for_method(method_name)
@@ -141044,6 +141064,9 @@ module Adamas::HIR
       when TypeRef::INT64, TypeRef::UINT64,
            TypeRef::FLOAT64 then return 8
       end
+      if enum_base = enum_base_type_for_ref(type_ref)
+        return hir_element_byte_size(enum_base)
+      end
       desc = @module.get_type_descriptor(type_ref)
       if desc
         if desc.kind == TypeKind::Union
@@ -141055,12 +141078,6 @@ module Adamas::HIR
           # narrow unions keep a pointer-sized carrier.
           union_size = type_size(type_ref)
           return union_size > pointer_word_bytes_i32 ? union_size : pointer_word_bytes_i32
-        end
-        if desc.kind == TypeKind::Primitive
-          # Enums are registered as Primitive; resolve their base-type size.
-          if base = enum_base_type_by_name?(desc.name)
-            return hir_element_byte_size(base)
-          end
         end
       end
       # Default: pointer size for reference types, structs, etc.
@@ -141080,11 +141097,8 @@ module Adamas::HIR
       when TypeRef::INT64, TypeRef::UINT64,
            TypeRef::FLOAT64 then return 8
       end
-      desc = @module.get_type_descriptor(type_ref)
-      if desc && desc.kind == TypeKind::Primitive
-        if base = enum_base_type_by_name?(desc.name)
-          return hir_element_byte_align(base)
-        end
+      if enum_base = enum_base_type_for_ref(type_ref)
+        return hir_element_byte_align(enum_base)
       end
       # Unions (inline or pointer) and all non-primitive types align to
       # pointer-word, matching MIR register_tuple_types.
@@ -141113,6 +141127,19 @@ module Adamas::HIR
         return base
       end
       nil
+    end
+
+    private def enum_base_type_for_ref(type : TypeRef) : TypeRef?
+      bases = @enum_base_types || return nil
+      descriptor = @module.get_type_descriptor(type) || return nil
+      return nil unless descriptor.kind.struct? || descriptor.kind.primitive?
+      name = descriptor.name
+      if base = bases[name]?
+        return base
+      end
+      if @type_aliases.has_key?(name)
+        bases[resolve_type_alias_chain_no_context(name)]?
+      end
     end
 
     private def union_type_cached?(type : TypeRef) : Bool
@@ -154139,11 +154166,8 @@ module Adamas::HIR
       object_id : ValueId,
       member_name : String,
     ) : ValueId?
-      enum_name = @enum_value_types.try(&.[object_id]?)
-      return nil unless enum_name
-
       target_type = case member_name
-                    when "value"          then enum_base_type(enum_name)
+                    when "value"          then ctx.type_of(object_id)
                     when "to_i", "to_i32" then TypeRef::INT32
                     when "to_i64"         then TypeRef::INT64
                     when "to_i16"         then TypeRef::INT16
@@ -154158,6 +154182,14 @@ module Adamas::HIR
                       nil
                     end
       return nil unless target_type
+      return nil if ctx.type_literal?(object_id)
+      value_type = ctx.type_of(object_id)
+      enum_name = @enum_value_types.try(&.[object_id]?)
+      # Nominal enum results such as typed constant and pointer reads carry
+      # their declaration in the value type instead of the scalar sidecar.
+      base = enum_name ? enum_base_type(enum_name) : enum_base_type_for_ref(value_type)
+      return nil unless base
+      target_type = base if member_name == "value"
 
       cast = Cast.new(ctx.next_id, target_type, object_id, target_type, safe: false)
       ctx.emit(cast)

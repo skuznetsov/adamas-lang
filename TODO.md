@@ -25165,11 +25165,13 @@ integration, fresh bootstrap, or LavinMQ parity.
   property setter. The installed-prelude JSON lexer emits an integer
   token after the opening bracket, and the pull parser reads its value
   (35q1354). Qualify the rest of the array and the File input separately.
-- [ ] Preserve the declared enum base width from HIR through MIR layout
-  and LLVM integer representation. Stock Crystal preserves a UInt64
-  member above 32 bits. The parent truncates it even with qualified enum
-  constants and no symbol autocast (35q1337). Qualify signed values, union
-  payloads, and the C ABI separately.
+- [x] Preserve the declared enum base width from HIR through MIR layout
+  and LLVM integer representation. The native differential covers UInt8,
+  Int8, and UInt64 fields, nominal pointer reads and writes, and a wide
+  enum union payload. The parent truncated a UInt64 member above 32 bits
+  even with qualified constants (35q1337).
+- [ ] Qualify enum carriers at C ABI boundaries and check full-width
+  Int128 formatting through the no-prelude interpolation path.
 - [ ] Qualify contextual Symbol assignment to nilable and multi-enum
   fields, parallel assignments, and class variables. Cover exact Symbol
   matches and ambiguous or missing enum members.
@@ -28942,8 +28944,13 @@ changes. No stdlib edits.
   gives 16 for the struct and leaves its alignment at a pointer word.
   A Proc field reports 24 versus 32 because its field carrier is one
   pointer. C union and packed C layouts have separate storage rules.
-- [ ] Share enum width between HIR field geometry and MIR/LLVM storage.
-  With adjacent UInt8 fields, a UInt8-based enum reports 24 instead of 8,
-  and an Int32-based enum reports 24 instead of 16. The emitted UInt8
-  enum slot uses an i32 load and store, so a layout-only change would make
-  it overwrite the next field. See the enum-width item above.
+- [x] Share the declared enum carrier between HIR field geometry and
+  MIR/LLVM storage. Byte, signed byte, and wide enum fields match Crystal
+  1.22.3 on object size, neighbor values and typed access.
+- The enum branch identity and inherited enum result regressions pass.
+  The older enum-member Array.new script reaches its compile timeout on
+  the parent and candidate. Its runtime assertion remains open.
+- Fresh S1 → S2 with installed 1.22.3 (211.61s) and bundled 1.18.2
+  (214.78s) stops at the existing pending `CLI#run_check` result. Neither
+  run emits S2. Source seal
+  `f99afcc2136e6a36320f00fc6ce9636d929583c96ddc547c4b8cc41555295194`.

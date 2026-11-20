@@ -3246,7 +3246,7 @@ module Adamas
         mir_lowering.register_class_types(hir_converter.class_info)
         bootstrap_trace_puts "[MIR_SETUP] register_class_types done" if mir_setup_trace
         bootstrap_trace_puts "[MIR_SETUP] register_enum_types enum_names=#{hir_converter.enum_names.size}" if mir_setup_trace
-        mir_lowering.register_enum_types(hir_converter.enum_names, hir_module.types)
+        mir_lowering.register_enum_types(hir_converter.enum_names, hir_converter.enum_base_types, hir_module.types)
         bootstrap_trace_puts "[MIR_SETUP] register_enum_types done" if mir_setup_trace
         bootstrap_trace_puts "[MIR_SETUP] register_module_types types=#{hir_module.types.size}" if mir_setup_trace
         mir_lowering.register_module_types(hir_module.types)
