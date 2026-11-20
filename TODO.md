@@ -1,5 +1,19 @@
 ### Recursive source result replay
 
+- [x] Follow the protected entry of a lowered `begin/rescue` or
+  `begin/ensure` when proving an independent normal return. Match the
+  `TryBegin` comparison with zero and preserve the barriers for `Raise`,
+  `Yield`, and `NoReturn`. The handler path cannot supply this proof.
+  `protected_normal_exit_repro.sh` fails on the parent and matches Crystal
+  1.22.3 in eager and lazy HIR. A missing method after the recursive call
+  is rejected in all three modes. The HIR spec also exercises a rescue-only
+  return.
+- [ ] Fresh S1-to-S2 at source seal
+  `3d48185204054be08ee8638023b242a6bf056d5e6e386a524874aa61a2b29d44`
+  still reports the pending result in `CLI#run_check` on installed 1.22.3
+  (214s) and bundled 1.18.2 (221s). Neither run produces S2. The remaining
+  recursive demand passes through `collect_scoped_body` and
+  `handle_scoped_body_macro_expansion`.
 - [x] Replay an exact source-result demand with the invoking call's checked
   arguments and entry context after an earlier force consumed the pending
   argument entry. Keep exact Def/arena and pending-evidence reconciliation.

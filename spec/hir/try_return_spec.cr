@@ -10,12 +10,22 @@ private def parse_try_return_spec(code : String) : {Adamas::Compiler::Frontend::
   {result.arena, result.roots}
 end
 
-private def lower_try_return_function(code : String) : Adamas::HIR::Function
+private def lower_try_return_code(code : String) : {Adamas::HIR::AstToHir, Adamas::HIR::Function}
   arena, exprs = parse_try_return_spec(code)
   converter = Adamas::HIR::AstToHir.new(arena)
   def_expr = exprs.find { |expr_id| arena[expr_id].is_a?(Adamas::Compiler::Frontend::DefNode) }
   raise "No function definition found" unless def_expr
-  converter.lower_def(arena[def_expr].as(Adamas::Compiler::Frontend::DefNode))
+  {converter, converter.lower_def(arena[def_expr].as(Adamas::Compiler::Frontend::DefNode))}
+end
+
+private def lower_try_return_function(code : String) : Adamas::HIR::Function
+  lower_try_return_code(code)[1]
+end
+
+class Adamas::HIR::AstToHir
+  def __test_source_checked_normal_exit?(function : Function) : Bool
+    source_checked_normal_exit?(function)
+  end
 end
 
 describe "HIR rescue return cleanup" do
@@ -157,5 +167,20 @@ describe "HIR rescue return cleanup" do
     end
     raise_blocks.size.should eq(1)
     raise_blocks.first.instructions.none? { |instruction| instruction.is_a?(Adamas::HIR::TryEnd) }.should be_true
+  end
+
+  it "uses only the protected path when proving an independent normal return" do
+    {"value" => true, %q(raise "boom") => false}.each do |body, normal_exit|
+      converter, func = lower_try_return_code(<<-CRYSTAL)
+        def probe(value : Int32) : Int32
+          begin
+            #{body}
+          rescue
+            42
+          end
+        end
+      CRYSTAL
+      converter.__test_source_checked_normal_exit?(func).should eq(normal_exit)
+    end
   end
 end

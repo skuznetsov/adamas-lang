@@ -119809,7 +119809,13 @@ module Adamas::HIR
         block = function.blocks[block_id]? || next
         while instruction = block.instructions[index]?
           case instruction
-          when TryBegin, Raise, Yield
+          when TryBegin
+            if (successor = checked_try_normal_successor(block, index, instruction)) &&
+               visited.add?({function, successor})
+              work << {function, successor, 0}
+            end
+            break
+          when Raise, Yield
             break
           when ExternCall
             break if instruction.noreturn
@@ -119843,6 +119849,20 @@ module Adamas::HIR
         end
       end
       false
+    end
+
+    # The initial setjmp returns zero. Only its protected-body edge can
+    # witness an exit without an exception from a pending operation.
+    private def checked_try_normal_successor(block : Block, index : Int32, entry : TryBegin) : BlockId?
+      return unless block.instructions.size == index + 3
+      zero = block.instructions[index + 1]
+      comparison = block.instructions[index + 2]
+      branch = block.terminator
+      return unless zero.is_a?(Literal) && zero.type == TypeRef::INT32 && zero.int_value == 0 &&
+                    comparison.is_a?(BinaryOperation) && comparison.op.eq? && comparison.type == TypeRef::BOOL &&
+                    comparison.left == entry.id && comparison.right == zero.id &&
+                    branch.is_a?(Branch) && branch.condition == comparison.id
+      branch.then_block
     end
 
     private def normal_exit_call_target(caller : Function, call : Call) : Function?
