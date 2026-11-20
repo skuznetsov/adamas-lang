@@ -6693,6 +6693,10 @@ module Adamas
         desc.type_params.first?
       end
 
+      private def pointer_element_is_nil?(pointer_hir_type : Adamas::HIR::TypeRef?) : Bool
+        pointer_element_hir_type(pointer_hir_type) == HIR::TypeRef::NIL
+      end
+
       # ─────────────────────────────────────────────────────────────────────────
       # Index Access Lowering
       # ─────────────────────────────────────────────────────────────────────────
@@ -11779,8 +11783,17 @@ module Adamas
 
       private def lower_pointer_load(load : HIR::PointerLoad) : ValueId
         builder = @builder.not_nil!
-
         ptr = get_value(load.pointer)
+
+        # Pointer(Nil) has no element bytes. Return typed nil directly instead
+        # of issuing a zero-sized/void load through a possibly one-past address.
+        if pointer_element_is_nil?(@hir_value_types[load.pointer]?)
+          # The HIR instructions producing pointer/index already ran. Resolve
+          # their values before suppressing the zero-byte memory operation.
+          load.index.try { |idx| get_value(idx) }
+          return builder.const_nil_typed(convert_type(load.type))
+        end
+
         result_type = convert_type(load.type)
 
         if idx = load.index
@@ -11840,6 +11853,13 @@ module Adamas
 
         ptr = get_value(store.pointer)
         val = get_value(store.value)
+
+        # Pointer(Nil) has no element bytes. Preserve the expression result but
+        # do not turn its one-past field address into a physical store.
+        if pointer_element_is_nil?(@hir_value_types[store.pointer]?)
+          store.index.try { |idx| get_value(idx) }
+          return val
+        end
 
         # Element stride must come from pointer type (Pointer(T)), not value type.
         # Value type can be alias/wrapper (e.g. Hash::Entry vs Entry) and produce

@@ -28909,9 +28909,13 @@ changes. No stdlib edits.
   bytes, while `child.as(Probe).bytes` must use the virtual base's layout.
   The same distinction applies to a join of sibling classes. A descendant
   inheriting an override must use the override's virtual owner.
-- [ ] Give a `Nil` instance field zero bytes. HIR currently charges eight
-  bytes despite MIR omitting its load and store. Crystal also accepts
-  `pointerof(@nil_field)` and typed Nil access, so check neighboring bytes.
+- [x] Give reference-class `Nil` instance fields zero bytes in the shared
+  layout. Typed Nil pointer access preserves evaluation without loading or
+  storing memory. The native regression matches Crystal on object size,
+  field location and adjacent values, and checks the emitted accessors.
+- Fresh S1 → S2 with installed stdlib 1.22.3 (205.40s) and bundled 1.18.2
+  (203.69s) stops at the existing `CLI#run_check` pending result. Source
+  seal `526a89f8a055e5ad20c252288fbf4e6fb430a0af5236ca1e89d5a3aa92a7e315`.
 - [ ] Reconcile field layout with Crystal for inline values and existing
   pointer carriers. With a UInt8 field on either side, stock Crystal
   reports 8 bytes for a two-byte struct, a two-byte tuple or named tuple,

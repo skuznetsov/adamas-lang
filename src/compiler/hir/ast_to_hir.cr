@@ -17702,7 +17702,7 @@ module Adamas::HIR
                 unless ivars.any? { |iv| iv.name == ivar_name }
                   offset = align_offset(offset_ref.value, type_alignment(ivar_type))
                   ivars << IVarInfo.new(ivar_name, ivar_type, offset)
-                  offset_ref.value = offset + field_storage_size(ivar_type)
+                  offset_ref.value = offset + class_ivar_storage_size_for_owner(ivar_type, class_name)
                 end
                 i += 2
                 next
@@ -17769,7 +17769,7 @@ module Adamas::HIR
             offset = align_offset(offset_ref.value, type_alignment(ivar_type))
             ivars << IVarInfo.new(ivar_name, ivar_type, offset,
               default_source: capture_ivar_default_source(decl_default_expr_id, decl_default_arena, class_name))
-            offset_ref.value = offset + field_storage_size(ivar_type)
+            offset_ref.value = offset + class_ivar_storage_size_for_owner(ivar_type, class_name)
           end
         end
       when Adamas::Compiler::Frontend::GetterNode
@@ -17818,7 +17818,7 @@ module Adamas::HIR
             offset = align_offset(offset_ref.value, type_alignment(ivar_type))
             ivars << IVarInfo.new(ivar_name, ivar_type, offset,
               default_source: capture_ivar_default_source(typed_default_expr_id, typed_default_arena, class_name))
-            offset_ref.value = offset + field_storage_size(ivar_type)
+            offset_ref.value = offset + class_ivar_storage_size_for_owner(ivar_type, class_name)
           end
         end
       when Adamas::Compiler::Frontend::ClassNode
@@ -27433,7 +27433,7 @@ module Adamas::HIR
         offset = align_offset(offset, type_alignment(ivar_type))
         ivars << IVarInfo.new(ivar_name, ivar_type, offset,
           default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name))
-        offset += field_storage_size(ivar_type)
+        offset += class_ivar_storage_size_for_owner(ivar_type, class_name)
       end
 
       if include_getter
@@ -27648,7 +27648,8 @@ module Adamas::HIR
                 ivars,
                 offset_ptr,
                 layout_info ? layout_info.is_struct : false,
-                layout_owner ? layout_owner.starts_with?("LibC::") || layout_owner.includes?("::Lib") : false
+                layout_owner ? layout_owner.starts_with?("LibC::") || layout_owner.includes?("::Lib") : false,
+                layout_owner
               )
             elsif param_type == TypeRef::VOID && existing.type != TypeRef::VOID
               param_type = existing.type
@@ -27659,7 +27660,7 @@ module Adamas::HIR
           else
             ivars << IVarInfo.new(ivar_name, param_type, offset_ptr.value)
             ivar_index_by_name[ivar_name] = ivars.size - 1
-            offset_ptr.value += field_storage_size(param_type)
+            offset_ptr.value += class_ivar_storage_size_for_owner(param_type, owner_name || @current_class)
           end
           if owner_name && (type_name = param_type_annotation)
             resolved = resolve_type_alias_chain(resolve_type_name_in_context(type_name))
@@ -28693,14 +28694,16 @@ module Adamas::HIR
       offset_ref : Pointer(Int32),
       is_struct : Bool,
       is_c_struct : Bool,
+      class_name : String? = nil,
     ) : Nil
-      offset_ref.value = realign_registered_ivar_offsets(ivars, is_struct, is_c_struct)
+      offset_ref.value = realign_registered_ivar_offsets(ivars, is_struct, is_c_struct, class_name)
     end
 
     private def realign_registered_ivar_offsets(
       ivars : Array(IVarInfo),
       is_struct : Bool,
       is_c_struct : Bool,
+      class_name : String? = nil,
     ) : Int32
       base_offset = is_struct ? 0 : 4
       return base_offset if ivars.empty?
@@ -28724,7 +28727,7 @@ module Adamas::HIR
             offset,
             default_source: ivar.default_source
           )
-          offset += field_storage_size(ivar_type, is_c_struct)
+          offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
         end
         ivar_idx += 1
       end
@@ -29628,7 +29631,7 @@ module Adamas::HIR
                       offset = align_offset(offset, type_alignment(ivar_type))
                       ivars << IVarInfo.new(ivar_name, ivar_type, offset,
                         default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name))
-                      offset += field_storage_size(ivar_type)
+                      offset += class_ivar_storage_size_for_owner(ivar_type, class_name)
                     end
                   when Adamas::Compiler::Frontend::AssignNode
                     target_node = @arena[member.target]
@@ -29653,7 +29656,7 @@ module Adamas::HIR
                         offset = align_offset(offset, type_alignment(inferred))
                         ivars << IVarInfo.new(ivar_name, inferred, offset,
                           default_source: capture_ivar_default_source(needs_expr ? default_expr : nil, needs_expr ? @arena : nil, class_name))
-                        offset += field_storage_size(inferred)
+                        offset += class_ivar_storage_size_for_owner(inferred, class_name)
                       end
                     end
                   when Adamas::Compiler::Frontend::MacroIfNode
@@ -43866,7 +43869,7 @@ module Adamas::HIR
             default_source: resolved_default_source
           )
           if existing.type == TypeRef::VOID && resolved_type != TypeRef::VOID
-            realign_registered_ivars(ivars, offset_ref, is_struct, is_c_struct)
+            realign_registered_ivars(ivars, offset_ref, is_struct, is_c_struct, class_name)
           end
         end
         if debug_filter = env_get("DEBUG_CLASS_IVAR_DECL")
@@ -43882,7 +43885,7 @@ module Adamas::HIR
           offset_ref.value,
           default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name)
         )
-        offset_ref.value += field_storage_size(ivar_type, is_c_struct)
+        offset_ref.value += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
         if debug_filter = env_get("DEBUG_CLASS_IVAR_DECL")
           if debug_filter == "1" || class_name.includes?(debug_filter)
             STDERR.puts "[IVAR_DECL] class=#{class_name} ivar=#{ivar_name} decl=#{ivar_decl} resolved=#{get_type_name_from_ref(ivar_type)} existing=(new)"
@@ -43921,7 +43924,7 @@ module Adamas::HIR
             default_source: resolved_default_source
           )
           if existing.type == TypeRef::VOID && resolved_type != TypeRef::VOID
-            return realign_registered_ivar_offsets(ivars, is_struct, is_c_struct)
+            return realign_registered_ivar_offsets(ivars, is_struct, is_c_struct, class_name)
           end
         end
         return offset
@@ -43934,7 +43937,7 @@ module Adamas::HIR
         aligned_offset,
         default_source: capture_ivar_default_source(default_expr_id, default_arena, class_name)
       )
-      aligned_offset + field_storage_size(ivar_type, is_c_struct)
+      aligned_offset + class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
     end
 
     # A generic superclass needs a concrete ClassInfo before the child copies
@@ -44550,7 +44553,7 @@ module Adamas::HIR
                 unless ivars.any? { |iv| iv.name == ivar_name }
                   offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
                   ivars << IVarInfo.new(ivar_name, ivar_type, offset)
-                  offset += field_storage_size(ivar_type, is_c_struct)
+                  offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
                 end
               end
             when Adamas::Compiler::Frontend::ClassVarDeclNode
@@ -45563,7 +45566,7 @@ module Adamas::HIR
                   if ivar_type != TypeRef::VOID
                     offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
                     ivars << IVarInfo.new(ivar_name, ivar_type, offset)
-                    offset += field_storage_size(ivar_type, is_c_struct)
+                    offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
                   end
                 end
               end
@@ -45593,7 +45596,7 @@ module Adamas::HIR
                   next if ivar_type == TypeRef::VOID
                   offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
                   ivars << IVarInfo.new(ivar_name, ivar_type, offset)
-                  offset += field_storage_size(ivar_type, is_c_struct)
+                  offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
                 end
               end
             end
@@ -45618,7 +45621,7 @@ module Adamas::HIR
                 end
                 offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
                 ivars << IVarInfo.new(ivar_name, ivar_type, offset)
-                offset += field_storage_size(ivar_type, is_c_struct)
+                offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct)
               end
             end
           end
@@ -45643,7 +45646,7 @@ module Adamas::HIR
               slot_type = union_type_for_values(TypeRef::NIL, value_type)
               offset = align_offset(offset, type_alignment(slot_type, is_c_struct))
               ivars << IVarInfo.new(name, slot_type, offset)
-              offset += field_storage_size(slot_type, is_c_struct)
+              offset += class_ivar_storage_size(slot_type, class_name, is_struct, is_c_struct)
             end
           end
           trace_concrete_registration LoweringBinaryTrace::Event::ConcreteRegisterPoint, class_name
@@ -45666,7 +45669,7 @@ module Adamas::HIR
       unless ivars.empty?
         saved_ctx = layout_owner_context_swap(class_name)
         begin
-          offset = realign_registered_ivar_offsets(ivars, is_struct, is_c_struct)
+          offset = realign_registered_ivar_offsets(ivars, is_struct, is_c_struct, class_name)
         ensure
           layout_owner_context_restore(saved_ctx)
         end
@@ -46382,7 +46385,7 @@ module Adamas::HIR
             offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
             new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
               default_source: ivar.default_source)
-            offset += field_storage_size(ivar_type, is_c_struct)
+            offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct)
             ivar_idx += 1
           end
           layout_owner_context_restore(saved_ctx)
@@ -46472,7 +46475,7 @@ module Adamas::HIR
         offset = align_offset(offset, type_alignment(ivar_type, is_c_struct))
         new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
           default_source: ivar.default_source)
-        offset += field_storage_size(ivar_type, is_c_struct)
+        offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct)
         ivar_idx += 1
       end
       layout_owner_context_restore(saved_ctx)
@@ -67551,16 +67554,22 @@ module Adamas::HIR
       type_alignment(elem_type_ref, c_context)
     end
 
-    # Helper for field storage bytes (Nil still needs pointer-sized slot)
+    # Generic fields keep Nil in a pointer-sized carrier. Reference-class ivar
+    # layout opts into zero-sized Nil fields through `class_ivar_storage_size`;
+    # containers and value structs retain their existing storage contract.
     # V2 ABI: non-C structs are heap-allocated and stored as pointers in fields.
     # When a struct's inline size < pointer size, the stored pointer would overlap
     # adjacent fields. Fix by using pointer size as minimum for struct-typed fields.
-    private def field_storage_size(type : TypeRef, c_context : Bool = false) : Int32
+    private def field_storage_size(
+      type : TypeRef,
+      c_context : Bool = false,
+      zero_sized_nil : Bool = false,
+    ) : Int32
       # B1a0 ledger: drop any stale branch record so the read below reflects
       # THIS resolution, then attribute the slot to the current owner layout.
       ledger_dep = Adamas::LayoutProbe.ledger_enabled? && !@layout_owner_context.nil?
       @probe_branch_by_type.delete(type.id) if ledger_dep
-      result = field_storage_size_impl(type, c_context)
+      result = field_storage_size_impl(type, c_context, zero_sized_nil)
       if Adamas::LayoutProbe.enabled?
         log_field_slot_decision(type, c_context, result)
       end
@@ -67685,7 +67694,11 @@ module Adamas::HIR
         effective: "new:id=#{new_info.type_ref.id} size=#{new_info.size} ivars=#{new_info.ivars.size} struct=#{new_info.is_struct}")
     end
 
-    private def field_storage_size_impl(type : TypeRef, c_context : Bool = false) : Int32
+    private def field_storage_size_impl(
+      type : TypeRef,
+      c_context : Bool = false,
+      zero_sized_nil : Bool = false,
+    ) : Int32
       storage = type_size(type, c_context)
       # Inline struct ABI: large structs (> pointer size) are stored INLINE.
       # Their field_storage_size is the inline size, not pointer size.
@@ -67723,7 +67736,63 @@ module Adamas::HIR
           end
         end
       end
-      storage == 0 && type == TypeRef::NIL ? pointer_word_bytes_i32 : storage
+      storage == 0 && type == TypeRef::NIL && !zero_sized_nil ? pointer_word_bytes_i32 : storage
+    end
+
+    # Reference-class instance fields use Nil's zero-byte representation. The
+    # default field-storage rule remains in force for structs, C layouts, and
+    # container-owned fields such as StaticArray elements and Hash::Entry.
+    private def class_ivar_storage_size(
+      type : TypeRef,
+      class_name : String?,
+      is_struct : Bool,
+      c_context : Bool = false,
+    ) : Int32
+      return field_storage_size(type, c_context) unless type == TypeRef::NIL && class_name
+
+      # Keep legacy C-context sizing separate from the exact owner-kind gate:
+      # the name heuristic is still supplied as c_context by existing callers,
+      # while only registered lib structs are excluded from zero-byte Nil.
+      owner_is_struct = class_ivar_owner_struct_kind?(class_name)
+      struct_field = owner_is_struct.nil? ? is_struct : owner_is_struct.not_nil!
+      field_storage_size(type, c_context, zero_sized_nil: !struct_field && !@lib_structs.includes?(class_name))
+    end
+
+    # Early source-registration paths do not all carry the owner's layout flags.
+    # Most fields take the existing generic path; only Nil needs an owner-kind
+    # lookup to select its zero-sized class-ivar representation.
+    private def class_ivar_storage_size_for_owner(type : TypeRef, class_name : String?) : Int32
+      class_ivar_storage_size(type, class_name, is_struct: true)
+    end
+
+    # Return a kind only when an authoritative owner registry has recorded it.
+    # In particular, false in @top_level_class_kinds means ordinary class.
+    private def class_ivar_owner_struct_kind?(class_name : String) : Bool?
+      kind = class_ivar_owner_struct_kind_exact?(class_name)
+      return kind unless kind.nil?
+      base_name = strip_generic_args(class_name)
+      return nil if base_name == class_name
+      class_ivar_owner_struct_kind_exact?(base_name)
+    end
+
+    private def class_ivar_owner_struct_kind_exact?(class_name : String) : Bool?
+      if info = @class_info[class_name]?
+        return info.is_struct
+      end
+      if @top_level_class_kinds.has_key?(class_name)
+        return @top_level_class_kinds[class_name]
+      end
+      if kind = @record_only_source_type_kinds[class_name]?
+        return true if kind == TypeKind::Struct
+        return false if kind == TypeKind::Class
+      end
+      if template = @generic_templates[class_name]?
+        return template.is_struct
+      end
+      @active_class_declaration_frames.reverse_each do |frame|
+        return frame.is_struct if frame.owner_name == class_name
+      end
+      nil
     end
 
     private def hir_tuple_storage_size(element_types : Array(TypeRef)) : Int32
@@ -69844,18 +69913,19 @@ module Adamas::HIR
               if ivars.unsafe_fetch(idx).type == TypeRef::VOID
                 existing = ivars.unsafe_fetch(idx)
                 layout_owner = @current_class
-                layout_info = layout_owner ? @class_info[layout_owner]? : nil
                 ivars[idx] = IVarInfo.new(
                   ivar_name,
                   inferred,
                   existing.offset,
                   default_source: existing.default_source
                 )
+                layout_info = layout_owner ? @class_info[layout_owner]? : nil
                 realign_registered_ivars(
                   ivars,
                   offset_ref,
                   layout_info ? layout_info.is_struct : false,
-                  layout_owner ? layout_owner.starts_with?("LibC::") || layout_owner.includes?("::Lib") : false
+                  layout_owner ? layout_owner.starts_with?("LibC::") || layout_owner.includes?("::Lib") : false,
+                  layout_owner
                 )
                 if class_name = @current_class
                   update_getter_return_types_for_ivar(class_name, ivar_name, inferred)
@@ -69863,7 +69933,7 @@ module Adamas::HIR
               end
             else
               ivars << IVarInfo.new(ivar_name, inferred, offset_ref.value)
-              offset_ref.value += field_storage_size(inferred)
+              offset_ref.value += class_ivar_storage_size_for_owner(inferred, @current_class)
               if class_name = @current_class
                 update_getter_return_types_for_ivar(class_name, ivar_name, inferred)
               end
@@ -156947,7 +157017,7 @@ module Adamas::HIR
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
               new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct))
               ivars << IVarInfo.new(name, value_type, new_offset)
-              new_size = new_offset + field_storage_size(value_type, is_c_struct)
+              new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
               discovered_info = ClassInfo.new(
                 class_info.name,
                 class_info.type_ref,
@@ -158557,7 +158627,7 @@ module Adamas::HIR
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
               new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct))
               ivars << IVarInfo.new(name, value_type, new_offset)
-              new_size = new_offset + field_storage_size(value_type, is_c_struct)
+              new_size = new_offset + class_ivar_storage_size(value_type, class_name, class_info.is_struct, is_c_struct)
               discovered_info = ClassInfo.new(
                 class_info.name,
                 class_info.type_ref,
