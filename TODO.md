@@ -221,9 +221,9 @@ Each fix has its own commit and regression (original Crystal 1.22.1 first).
   use; original Crystal narrows unless the variable is mutably closured.
 - [ ] A grouped left `(a && b) && c` collects no capture proof.
 - [ ] Top-level `include` raises "Unsupported AST node type IncludeNode".
-- [ ] Prelude hello stubs: `shift?`, `Symbol#!=`, `Symbol#to_s`;
-  print_error `%s` is not substituted; a top-level raise reaches
-  `_URC_END_OF_STACK`; a top-level `fun` does not link without the prelude.
+- [ ] Remaining prelude hello stubs include `shift?` and `Symbol#!=`.
+  `print_error` leaves `%s` unsubstituted. A top-level raise reaches
+  `_URC_END_OF_STACK`. A top-level `fun` fails to link without the prelude.
 
 ### 2026-11-20 — Prove computed integer operands of recursive tuple returns
 - [x] Prove operands in an independent physical tuple return through their
@@ -28827,3 +28827,21 @@ changes. No stdlib edits.
   in the no-prelude check even though Crystal requires a `LoopBase`
   instance. Measure HIR variant growth where a body ignores its typed
   reference parameter before considering ABI-level body coalescing.
+
+## Native Symbol string conversion (2026-11-20)
+
+- [x] Keep the exact call when every materialized sibling needs an operand
+  that the call lacks. MIR previously bound the nilary `Symbol#to_s` to a
+  sole IO overload and passed a null IO. Multiple IO siblings produced an
+  ambiguity for that same call.
+- [x] Emit the existing symbol-table lookup for the bodyless primitive when
+  the unresolved symbol and ABI match. The ordinary and missing-body
+  emission paths share the lookup. LLVM previously emitted an abort stub
+  for the unresolved primitive.
+- Direct conversion, inspection, union dispatch, and calls through
+  multiple IO overloads match Crystal 1.22.3. The two regression scripts
+  pass along with 66 focused MIR and defaulted-call examples.
+- Fresh S1 → S2 checks with installed stdlib 1.22.3 (219.07s) and bundled
+  stdlib 1.18.2 (212.60s) both reach the pending `CLI#run_check` result for
+  the two `IO::FileDescriptor` arguments. Neither emits S2. Source seal
+  `2d1c192ac5452d77275d1fc770b41f7b1d7a89a947c7a85f08915d0560195f94`.

@@ -7311,16 +7311,21 @@ module Adamas
                 strict_resolve_note("arity", method_name_str, func.name) if func
               end
 
-              # A sole family member is an unambiguous legacy fallback. With
-              # multiple members, choosing the first one makes call identity
-              # depend on HIR insertion order and can bind the wrong overload.
+              # A legacy family fallback needs enough operands for the MIR
+              # parameters, including self. If every sibling needs a missing
+              # operand, preserve the exact name for missing-body emission.
+              # For example, the bodyless Symbol#to_s and its IO overloads
+              # share a family, while only the latter have MIR functions.
               unless func
-                if all_overloads.size == 1
-                  func = all_overloads.first
-                  strict_resolve_note("sole", method_name_str, func.name)
-                elsif all_overloads.size > 1
-                  candidate_names = all_overloads.map(&.name).sort.join(", ")
-                  raise "Ambiguous MIR call target #{method_name_str}: candidates #{candidate_names}"
+                supplied_args = args.size
+                if candidate = all_overloads.find { |overload| overload.params.size <= supplied_args }
+                  if all_overloads.size == 1
+                    func = candidate
+                    strict_resolve_note("sole", method_name_str, func.name)
+                  else
+                    candidate_names = all_overloads.map(&.name).sort.join(", ")
+                    raise "Ambiguous MIR call target #{method_name_str}: candidates #{candidate_names}"
+                  end
                 end
               end
             else
