@@ -101362,6 +101362,23 @@ module Adamas::HIR
                 set_function_def_arena(layout_name, resolve_arena_for_def(candidate_def, candidate_arena))
               end
               super_method_name = layout_name
+            else
+              # An untyped ancestor def is registered once under its arity key
+              # (`B#initialize$arity2`), but each argument-type vector needs its
+              # own body, exactly as for an ordinary call. Specialize the super
+              # target from the call-site types the same way; otherwise every
+              # subclass's `super` shares the body lowered for the first one
+              # and later callers pass, e.g., an Int32 where it reads a String.
+              # Only plain positional arity keys are respecialized: named-only,
+              # splat and block shapes carry markers a bare callsite mangle
+              # would drop.
+              if super_plain_arity_target?(candidate_name)
+                specialized = prefer_callsite_over_arity(candidate_name, base_method_name, candidate_arg_types, false)
+                if callsite = prefer_callsite_specialization(base_method_name, specialized, candidate_arg_types, false)
+                  specialized = callsite
+                end
+                super_method_name = specialized
+              end
             end
             break
           end
@@ -101457,6 +101474,14 @@ module Adamas::HIR
       ctx.emit(call)
       ctx.register_type(call.id, return_type)
       call.id
+    end
+
+    # `Owner#m$arityN` (optionally after a typed prefix): the registration key
+    # of a positional-only def with an unrestricted parameter.
+    private def super_plain_arity_target?(name : String) : Bool
+      marker = name.rindex("$arity") || return false
+      digits = name[(marker + "$arity".size)..]
+      !digits.empty? && digits.each_char.all?(&.ascii_number?)
     end
 
     # `super` inside `def self.m` targets the nearest ancestor class method `m`
