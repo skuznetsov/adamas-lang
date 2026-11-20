@@ -12965,13 +12965,12 @@ module Adamas::HIR
       virtual_replay_specialized_name(selected_name, call_types, has_block, source_arguments, named_block_call)
     end
 
-    # Crystal specializes an inherited virtual body for the selected static
-    # receiver root (or for an override owner below that root). The ordinary
-    # concrete replay policy below intentionally re-owns some inherited bodies
-    # as the runtime child, which is wrong for `instance_sizeof(self)` and
-    # `instance_sizeof(typeof(self))` in a virtual call.
-    private def virtual_layout_query_target_name(
+    # A virtual match inherits the static receiver from the root, or introduces
+    # a new receiver when a descendant declares the selected override. The
+    # same receiver must type nested self calls and any expanded macros.
+    private def virtual_static_receiver_target_name(
       static_root : String,
+      runtime_owner : String,
       selected_name : String,
       selected_def : Adamas::Compiler::Frontend::DefNode,
       call_types : Array(TypeRef),
@@ -12980,22 +12979,30 @@ module Adamas::HIR
     ) : String?
       body = selected_def.body || return nil
       source_arena = @function_def_arenas[selected_name]? || return nil
-      return nil unless body.any? { |expr_id| has_instance_layout_query?(expr_id, source_arena) }
-      unless @function_defs[selected_name]?.try(&.same?(selected_def))
-        raise LoweringError.new("virtual instance-size selection lost its exact source Def/Arena: #{selected_name}", selected_def)
-      end
-
       parts = parse_method_name(selected_name)
-      method_name = parts.method ||
-                    raise LoweringError.new("virtual instance-size selection has no method name: #{selected_name}", selected_def)
-      unless parts.separator == '#'
-        raise LoweringError.new("virtual instance-size selection is not an instance method: #{selected_name}", selected_def)
-      end
-
       selected_owner = parts.owner
       root_owner = normalize_method_owner_name(static_root)
+      # Exact class replay has all three owners and their inheritance relation.
+      # Broad dispatch and module/generic aliases still have the narrower
+      # instance-layout admission below until their owners can be resolved.
+      exact_class_replay = !broad_virtual_target_root?(root_owner) &&
+                           @class_info[root_owner]?.try { |info| !info.is_struct } &&
+                           (root_owner != runtime_owner || root_owner != selected_owner) &&
+                           class_inherits_from?(runtime_owner, root_owner) &&
+                           class_inherits_from?(runtime_owner, selected_owner)
+      return nil unless exact_class_replay || body.any? { |expr_id| has_instance_layout_query?(expr_id, source_arena) }
+      unless @function_defs[selected_name]?.try(&.same?(selected_def))
+        raise LoweringError.new("virtual receiver selection lost its exact source Def/Arena: #{selected_name}", selected_def)
+      end
+
+      method_name = parts.method ||
+                    raise LoweringError.new("virtual receiver selection has no method name: #{selected_name}", selected_def)
+      unless parts.separator == '#'
+        raise LoweringError.new("virtual receiver selection requires an instance method: #{selected_name}", selected_def)
+      end
+
       if root_owner.empty? || selected_owner.empty?
-        raise LoweringError.new("virtual instance-size selection has no receiver owner: #{selected_name}", selected_def)
+        raise LoweringError.new("virtual receiver selection has no receiver owner: #{selected_name}", selected_def)
       end
 
       receiver_owner = if class_inherits_from?(selected_owner, root_owner) ||
@@ -13007,7 +13014,7 @@ module Adamas::HIR
                          root_owner
                        else
                          raise LoweringError.new(
-                           "virtual instance-size source owner #{selected_owner} is unrelated to static root #{root_owner}",
+                           "virtual source owner #{selected_owner} is unrelated to static root #{root_owner}",
                            selected_def,
                          )
                        end
@@ -13024,7 +13031,7 @@ module Adamas::HIR
     # it under the receiver owner Crystal selected for virtual self. Retain the
     # source receipt across queued lowering so a nested replay cannot reselect
     # a same-arity sibling or fall back to the declaration owner's self.
-    private def lower_virtual_layout_query_target(
+    private def lower_virtual_static_receiver_target(
       target_name : String,
       selected_name : String,
       selected_def : Adamas::Compiler::Frontend::DefNode,
@@ -13032,14 +13039,14 @@ module Adamas::HIR
       exact_demand : Bool,
     ) : Nil
       source_arena = @function_def_arenas[selected_name]? ||
-                     raise LoweringError.new("virtual instance-size target lost its selected source Arena: #{selected_name}", selected_def)
+                     raise LoweringError.new("virtual receiver target lost its selected source Arena: #{selected_name}", selected_def)
       unless @function_defs[selected_name]?.try(&.same?(selected_def))
-        raise LoweringError.new("virtual instance-size target selected a stale source Def: #{selected_name}", selected_def)
+        raise LoweringError.new("virtual receiver target selected a stale source Def: #{selected_name}", selected_def)
       end
 
       binding = ForceLowerExactSourceBinding.new(selected_def, source_arena, selected_name)
       unless force_lower_exact_source_matches?(target_name, binding)
-        raise LoweringError.new("virtual instance-size target conflicts with an existing source owner: #{target_name}", selected_def)
+        raise LoweringError.new("virtual receiver target conflicts with an existing source owner: #{target_name}", selected_def)
       end
       if prior = @force_lower_replay_source_bindings[target_name]?
         # Direct and virtual replay can reach the same body through distinct
@@ -13051,7 +13058,7 @@ module Adamas::HIR
                prior_self_owner == method_owner(target_name) &&
                force_lower_exact_source_matches?(target_name, prior)
           raise LoweringError.new(
-            "virtual instance-size target has conflicting selected source receipts: #{target_name} (#{prior.source_registry_name} vs #{selected_name})",
+            "virtual receiver target has conflicting selected source receipts: #{target_name} (#{prior.source_registry_name} vs #{selected_name})",
             selected_def,
           )
         end
@@ -13257,9 +13264,10 @@ module Adamas::HIR
       if resolved
         resolved_name = resolved[0]
         resolved_owner = method_owner(strip_type_suffix(resolved_name))
-        layout_query_target = if !exact_owner_required && (parent = replay_parent)
-                                virtual_layout_query_target_name(
+        static_receiver_target = if !exact_owner_required && (parent = replay_parent)
+                                virtual_static_receiver_target_name(
                                   parent,
+                                  owner,
                                   resolved_name,
                                   resolved[1],
                                   call_types,
@@ -13283,11 +13291,11 @@ module Adamas::HIR
           @vtr_stats_reuse_check_calls &+= 1
           @vtr_stats_reuse_check_time_ns &+= (Time.instant - reuse_check_started_at.not_nil!).total_nanoseconds.to_i64
         end
-        if layout_query_target
-          remember_callsite_arg_types(layout_query_target, call_types, call_literals, has_block: has_block_call,
+        if static_receiver_target
+          remember_callsite_arg_types(static_receiver_target, call_types, call_literals, has_block: has_block_call,
             source_argument_facts: source_argument_facts)
-          lower_virtual_layout_query_target(
-            layout_query_target,
+          lower_virtual_static_receiver_target(
+            static_receiver_target,
             resolved_name,
             resolved[1],
             replay_trace_source,
@@ -13333,7 +13341,7 @@ module Adamas::HIR
             source_argument_facts: source_argument_facts)
           lower_required_virtual_target_function(selected_target, replay_source: replay_trace_source)
         end
-        if layout_query_target
+        if static_receiver_target
           if parent = replay_parent
             unless bare_reference_generic_template?(parent)
               # The MIR dispatch key comes from the original static-root call's
@@ -13349,12 +13357,12 @@ module Adamas::HIR
               # MIR uses everything after '#', including the method name for
               # untyped/zero-argument calls and the full overload suffix otherwise.
               static_separator = static_call_name.index('#').not_nil!
-              selected_separator = layout_query_target.index('#').not_nil!
+              selected_separator = static_receiver_target.index('#').not_nil!
               dispatch_suffix = static_call_name.byte_slice(static_separator + 1)
-              selected_suffix = layout_query_target.byte_slice(selected_separator + 1)
+              selected_suffix = static_receiver_target.byte_slice(selected_separator + 1)
               unless selected_suffix == dispatch_suffix
                 raise LoweringError.new(
-                  "virtual instance-size target changes the static call suffix: #{static_call_name} -> #{layout_query_target}",
+                  "virtual receiver target changes the static call suffix: #{static_call_name} -> #{static_receiver_target}",
                   resolved[1],
                 )
               end
@@ -13363,7 +13371,7 @@ module Adamas::HIR
                 owner,
                 dispatch_suffix,
                 call_types.size,
-                layout_query_target,
+                static_receiver_target,
               )
             end
           end

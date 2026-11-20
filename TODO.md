@@ -28919,10 +28919,9 @@ changes. No stdlib edits.
   (207.09s) and bundled 1.18.2 (205.92s). The hierarchy and bare-call
   dispatch regressions pass. The source-fact transport suite reports the
   same typed `dispatch` result error on this candidate and d2a2a71f.
-- [ ] Verify virtual self through macro-expanded queries and nested calls.
-  The current exact target contract covers source bodies containing the
-  query directly. Mixed reference and value joins need separate comparison
-  against Crystal's type merge.
+- [ ] Verify static self through broad virtual roots and module or generic
+  aliases where the selected receiver is unavailable. Mixed reference and
+  value joins need separate comparison against Crystal's type merge.
 - [x] Give reference-class `Nil` instance fields zero bytes in the shared
   layout. Typed Nil pointer access preserves evaluation without loading or
   storing memory. The native regression matches Crystal on object size,
@@ -28954,3 +28953,23 @@ changes. No stdlib edits.
   (214.78s) stops at the existing pending `CLI#run_check` result. Neither
   run emits S2. Source seal
   `f99afcc2136e6a36320f00fc6ce9636d929583c96ddc547c4b8cc41555295194`.
+- [x] Bind nested helpers to the receiver selected for exact class virtual
+  calls. The receiver follows the static root and changes when a descendant
+  declares the selected override. This applies to the whole body, including
+  helpers and macro expansions, using the same Def, arena and dispatch
+  receipt as a direct size query.
+- The Crystal differential covers nested helpers, inherited and dynamic
+  overrides, and macro-expanded queries. The positive fixture fails at the
+  helper comparison on the parent and passes in lazy and eager lowering on
+  this source. All 34 invalid operands still produce the expected errors.
+  The descendant-method regression reports the same merged-call rejection
+  diagnostic mismatch on the parent and this source.
+- Fresh S1 → S2 at source seal
+  `c31d3452d9629a80648d67d95bd236a61e225c3b10d6d904b5838816a87e2fdd`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (197.89s) and bundled 1.18.2 (203.61s). Neither run emits S2.
+- [ ] Prove when a direct inherited method can share its ancestor body
+  across macro expansions. A receiverless helper that expands
+  `instance_sizeof(typeof(self))` still yields 16 on a concrete 24-byte
+  subtype. The virtual receiver receipt does not participate in this
+  direct inherited call.

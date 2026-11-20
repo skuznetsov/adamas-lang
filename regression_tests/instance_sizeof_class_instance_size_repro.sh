@@ -17,6 +17,10 @@ lib LibC
   fun free(pointer : Void*) : Void
 end
 
+macro receiver_bytes
+  instance_sizeof(typeof(self))
+end
+
 class Empty
 end
 
@@ -36,6 +40,26 @@ abstract class Wide
   def instance_bytes_via_typeof
     instance_sizeof(typeof(self))
   end
+
+  def instance_bytes_via_helper
+    layout_bytes &+ layout_adjustment
+  end
+
+  def instance_bytes_via_macro_helper
+    macro_layout_bytes
+  end
+
+  def layout_adjustment : Int32
+    0
+  end
+
+  private def layout_bytes : Int32
+    instance_sizeof(typeof(self))
+  end
+
+  private def macro_layout_bytes : Int32
+    receiver_bytes
+  end
 end
 
 class Child < Wide
@@ -43,6 +67,10 @@ class Child < Wide
 
   def tail
     @tail
+  end
+
+  def layout_adjustment : Int32
+    1
   end
 end
 
@@ -62,6 +90,14 @@ class Middle < Wide
 
   def instance_bytes_via_typeof
     instance_sizeof(typeof(self))
+  end
+
+  def instance_bytes_via_helper
+    middle_layout_bytes
+  end
+
+  private def middle_layout_bytes : Int32
+    receiver_bytes
   end
 end
 
@@ -88,6 +124,14 @@ abstract class SizeGrand
   def inherited_size_via_alias
     receiver = self
     instance_sizeof(typeof(receiver))
+  end
+
+  def inherited_size_via_helper
+    inherited_layout_bytes
+  end
+
+  private def inherited_layout_bytes : Int32
+    instance_sizeof(typeof(self))
   end
 end
 
@@ -251,6 +295,9 @@ LibC.exit(34) unless child.instance_bytes_via_typeof == 32
 wide = child.as(Wide)
 LibC.exit(41) unless wide.instance_bytes == 24
 LibC.exit(42) unless wide.instance_bytes_via_typeof == 24
+LibC.exit(57) unless wide.instance_bytes_via_helper == 25
+LibC.exit(58) unless child.instance_bytes_via_helper == 33
+LibC.exit(63) unless wide.instance_bytes_via_macro_helper == 24
 
 # A method overridden below the static receiver keeps the override owner's
 # self type while a more-derived runtime class inherits that override.
@@ -258,6 +305,7 @@ overridden = Leaf.new(5_i64, 1_u8, 9_i64, 17_i64).as(Wide)
 LibC.exit(43) unless overridden.instance_bytes == 32
 LibC.exit(44) unless overridden.instance_bytes_via_typeof == 32
 LibC.exit(45) unless child.instance_bytes == 32
+LibC.exit(59) unless overridden.instance_bytes_via_helper == 32
 
 # The receiver alias carries self through a local and typeof. Virtual dispatch
 # through LayoutBase must keep the selected body's static self type for an
@@ -278,6 +326,8 @@ LibC.exit(51) unless middle_root.inherited_size == instance_sizeof(SizeMiddle)
 LibC.exit(52) unless middle_root.inherited_size_via_typeof == instance_sizeof(SizeMiddle)
 LibC.exit(53) unless middle_root.inherited_size_via_alias == instance_sizeof(SizeMiddle)
 LibC.exit(54) unless size_leaf.inherited_size == instance_sizeof(SizeLeaf)
+LibC.exit(60) unless middle_root.inherited_size_via_helper == instance_sizeof(SizeMiddle)
+LibC.exit(61) unless size_leaf.inherited_size_via_helper == instance_sizeof(SizeLeaf)
 
 def check_sibling_join(first : Bool)
   joined = if first
@@ -287,6 +337,7 @@ def check_sibling_join(first : Bool)
            end
   LibC.exit(55) unless joined.instance_bytes == instance_sizeof(Wide)
   LibC.exit(56) unless joined.instance_bytes_via_typeof == instance_sizeof(Wide)
+  LibC.exit(62) unless joined.instance_bytes_via_helper == (first ? 25 : 24)
 end
 
 check_sibling_join(true)
