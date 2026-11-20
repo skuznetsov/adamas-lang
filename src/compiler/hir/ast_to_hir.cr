@@ -63586,8 +63586,11 @@ module Adamas::HIR
     private def resolved_call_return_type_for_repair(inst : Call, value_types : Hash(ValueId, TypeRef)) : TypeRef
       candidate = TypeRef::VOID
       candidate_from_materialized_function = false
+      # A super tag returns what its target returns; asking for the tagged
+      # name would lower a second body under it (see super_call_tag_target).
+      target_name = super_call_tag_target(inst.method_name) || inst.method_name
 
-      if target = @module.function_by_name(inst.method_name)
+      if target = @module.function_by_name(target_name)
         target_return = target.return_type
         if target_return != TypeRef::VOID && target_return != TypeRef::NIL
           candidate = target_return
@@ -63596,12 +63599,12 @@ module Adamas::HIR
       end
 
       if candidate == TypeRef::VOID
-        candidate = get_function_return_type(inst.method_name)
+        candidate = get_function_return_type(target_name)
       end
 
       if candidate == TypeRef::VOID
-        base_name = strip_type_suffix(inst.method_name)
-        if base_name != inst.method_name
+        base_name = strip_type_suffix(target_name)
+        if base_name != target_name
           candidate = get_function_return_type(base_name)
         end
       end
@@ -90490,6 +90493,33 @@ module Adamas::HIR
       false
     end
 
+    # lower_super emits `Call("X_super")` for the selected ancestor target X.
+    # The tag only asks MIR for a static (non-virtual) call; MIR strips it
+    # whenever no function is named `X_super`. Returns X when `name` is such a
+    # tag over a known source def, nil when `name` is a real target (a source
+    # method whose own name ends in `_super`, e.g. zero-argument `def foo_super`).
+    private def super_call_tag_target(name : String) : String?
+      return nil unless name.ends_with?("_super")
+      return nil if @module.has_function?(name) || @function_defs.has_key?(name)
+      parts = parse_method_name_compact(name)
+      if (separator = parts.separator) && (method_name = parts.method) &&
+         parts.base == name && method_name.ends_with?("_super")
+        return nil if qualified_source_method_family_exists?(parts.owner, method_name, separator)
+      end
+      target = name.byte_slice(0, name.bytesize - "_super".bytesize)
+      return nil if target.empty?
+      return target if @module.has_function_with_body?(target) ||
+                       @function_defs.has_key?(target) ||
+                       @function_defs.has_key?(strip_type_suffix(target))
+      # Untyped defs register under `$arityN`/flag keys, so look the target
+      # up by its source method family, as qualified_source_call_family_exists? does.
+      target_parts = parse_method_name_compact(target)
+      target_separator = target_parts.separator || return nil
+      target_method = target_parts.method || return nil
+      return nil unless qualified_source_method_family_exists?(target_parts.owner, target_method, target_separator)
+      target
+    end
+
     private def hir_value_type_for_qualified_call_argument?(call : Call, index : Int32, value_types : Hash(ValueId, TypeRef)) : Bool
       return false if index < 0 || index >= call.args.size
       type = value_types[call.args[index]]? || return false
@@ -91090,9 +91120,17 @@ module Adamas::HIR
                 clear_function_state(name)
               end
               next if function_state(name).in_progress?
-              missing << name
-              if available_demands = incremental_function_available_demands
-                available_demands << name
+              super_tag_target = super_call_tag_target(name)
+              # A super tag demands its target X, never a body named `X_super`:
+              # lowering the tagged name creates a second body that MIR then
+              # prefers over X, and an untyped `**opts` target loses its
+              # NamedTuple layout because `_double_splat` is no longer the
+              # name's ABI suffix.
+              unless super_tag_target
+                missing << name
+                if available_demands = incremental_function_available_demands
+                  available_demands << name
+                end
               end
               if summary = missing_summary
                 parts3 = parse_method_name_compact(name)
@@ -91118,24 +91156,21 @@ module Adamas::HIR
               # for "X_super" first, the strip-skip fires and runtime aborts.
               # Queue the un-suffixed actual method so its body lowers, which lets
               # lower_super path 2 materialize the included-module super body too.
-              if name.ends_with?("_super")
-                un_super = name[0, name.size - 6]
-                unless un_super.empty? || @module.has_function_with_body?(un_super) ||
+              if un_super = super_tag_target
+                unless @module.has_function_with_body?(un_super) ||
                        function_state(un_super).in_progress?
-                  if @function_defs.has_key?(un_super) || @function_defs.has_key?(strip_type_suffix(un_super))
-                    if function_state(un_super).completed?
-                      clear_function_state(un_super)
-                    end
-                    if full_demands = incremental_full_demands
-                      full_demands << un_super
-                    end
-                    if function_demands = incremental_function_demands
-                      function_demands << un_super
-                    end
-                    missing << un_super
-                    if available_demands = incremental_function_available_demands
-                      available_demands << un_super
-                    end
+                  if function_state(un_super).completed?
+                    clear_function_state(un_super)
+                  end
+                  if full_demands = incremental_full_demands
+                    full_demands << un_super
+                  end
+                  if function_demands = incremental_function_demands
+                    function_demands << un_super
+                  end
+                  missing << un_super
+                  if available_demands = incremental_function_available_demands
+                    available_demands << un_super
                   end
                 end
               end
