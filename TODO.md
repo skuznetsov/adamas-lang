@@ -28886,6 +28886,13 @@ changes. No stdlib edits.
 - Fresh S1 → S2 with installed stdlib 1.22.3 (232.97s) and bundled 1.18.2
   (228.90s) stops at the existing `CLI#run_check` pending result. Source
   seal `65bfdb1551cfd069bff0b6ad27f6775810ddc90a00181025f549b946e358d0e4`.
+- [x] Reject registered C aggregates, including C unions and aliases,
+  before accepting a ClassInfo as a reference class. Preserve Crystal's
+  function diagnostic for both spellings of an applied Proc. The
+  differential regression now checks 34 rejected programs.
+- Fresh S1 → S2 with installed stdlib 1.22.3 (204.65s) and bundled 1.18.2
+  (202.36s) stops at the existing `CLI#run_check` pending result. Source
+  seal `f192d2b681fda4534c43a1495e6b74dcd8ea506bcb0543b9d383528a3e49dfbe`.
 - [ ] Keep the statically selected virtual self owner on the dispatch arm.
   With `Probe#bytes = instance_sizeof(self)`, a concrete child adds eight
   bytes, while `child.as(Probe).bytes` must use the virtual base's layout.

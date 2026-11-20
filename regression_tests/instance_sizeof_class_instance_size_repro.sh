@@ -76,10 +76,21 @@ end
 module Mark
 end
 
+lib Foreign
+  struct Pair
+    tag : UInt8
+  end
+
+  union Choice
+    tag : UInt8
+  end
+end
+
 alias ColdBox = Box(Int64)
 alias WideAlias = Wide
 alias WideClass = Wide.class
 alias Word = Int32
+alias ForeignChoice = Foreign::Choice
 
 macro bytes(type)
   instance_sizeof({{ type }})
@@ -189,9 +200,15 @@ syntax='expecting|unexpected|expected'
 reject primitive 'LibC.exit(instance_sizeof(Int32))' "$class_only"
 reject primitive_alias 'LibC.exit(instance_sizeof(Word))' "$class_only"
 reject struct 'LibC.exit(instance_sizeof(Pair))' "$class_only"
+reject foreign_struct 'LibC.exit(instance_sizeof(Foreign::Pair))' "$class_only"
+reject foreign_union 'LibC.exit(instance_sizeof(Foreign::Choice))' "$class_only"
+reject foreign_union_alias 'LibC.exit(instance_sizeof(ForeignChoice))' "$class_only"
 reject module 'LibC.exit(instance_sizeof(Mark))' "$class_only"
 reject pointer 'LibC.exit(instance_sizeof(Wide*))' "$class_only"
 reject tuple 'LibC.exit(instance_sizeof({Wide, Wide}))' "$class_only"
+reject named_tuple 'LibC.exit(instance_sizeof({field: UInt8}))' "$class_only"
+reject proc 'LibC.exit(instance_sizeof(Proc(Int32, Int32)))' "$class_only"
+reject proc_arrow 'LibC.exit(instance_sizeof(Int32 -> Int32))' "$class_only"
 reject static_array 'LibC.exit(instance_sizeof(Wide[2]))' "$class_only"
 reject nil 'LibC.exit(instance_sizeof(Nil))' "$class_only"
 reject void 'LibC.exit(instance_sizeof(Void))' "$class_only"
@@ -206,6 +223,7 @@ reject typeof_metaclass_call 'LibC.exit(instance_sizeof(typeof(local.class())))'
 reject typeof_metaclass_union 'LibC.exit(instance_sizeof(typeof(local.class) | String))' "$class_only"
 reject grouped_typeof_metaclass 'LibC.exit(instance_sizeof((typeof((local.class)))))' "$class_only"
 reject typeof_class_literal 'LibC.exit(instance_sizeof(typeof(Child)))' "$class_only"
+reject typeof_symbol 'LibC.exit(instance_sizeof(typeof(:tag)))' "$class_only"
 reject unapplied_generic 'LibC.exit(instance_sizeof(Box))' 'uninstantiated generic'
 reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
 reject value_operand 'LibC.exit(instance_sizeof(local))' "$syntax"

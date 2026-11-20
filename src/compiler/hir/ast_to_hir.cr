@@ -99776,9 +99776,18 @@ module Adamas::HIR
         type
       end
       type = array_literal_element_type(variants)
+      # The display name of an applied Proc is "Proc". Preserve its
+      # function kind before resolving class and bare-generic owners.
+      if type && @module.get_type_descriptor(type).try(&.kind.proc?)
+        raise LoweringError.new("instance_sizeof can only be used with a class, but #{name} is a function", node)
+      end
       canonical_name = type ? get_type_name_from_ref(type) : name
       info = @class_info[canonical_name]?
-      return reference_instance_layout_size(canonical_name, info) if info && !info.is_struct && info.size >= 4
+      # C unions use a ClassInfo entry in the frontend, but lib declarations
+      # cannot denote Crystal class instances.
+      if info && !info.is_struct && info.size >= 4 && !@lib_structs.includes?(info.name)
+        return reference_instance_layout_size(canonical_name, info)
+      end
 
       if @generic_templates.has_key?(canonical_name) || BUILTIN_GENERIC_BASES.includes?(canonical_name) ||
          canonical_name == "Union" || canonical_name == "Indexable"
