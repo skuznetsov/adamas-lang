@@ -1,5 +1,18 @@
 ### Recursive source result replay
 
+- [x] Replay an exact source-result demand with the invoking call's checked
+  arguments and entry context after an earlier force consumed the pending
+  argument entry. Keep exact Def/arena and pending-evidence reconciliation.
+  `selected_source_call_retry_repro.sh` exercises a narrowed positional
+  argument in a recursive collector and checks both a wrong argument and
+  a missing method in the reachable caller tail.
+- [ ] Fresh S1-to-S2 at source seal
+  `818c612247526c51ce51782f44d3613c4e1fc025ab53e065c023d617e9fd3e68`
+  restores the collector's argument capture on installed Crystal 1.22.3
+  (204s) and bundled 1.18.2 (208s). Both still report the pending result in
+  `CLI#run_check`. The retry now reaches `collect_scoped_body` and
+  `handle_scoped_body_macro_expansion` in the recursive enum path. Neither
+  run produces S2.
 - [x] Follow a directly generated HIR field reader when checking the normal
   exit of a recursive body. The field reader has no source Def or return
   receipt. Check its direct receiver ABI and its single field load and return.

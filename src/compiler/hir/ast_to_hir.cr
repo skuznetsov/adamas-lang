@@ -119280,6 +119280,7 @@ module Adamas::HIR
     private def replay_force_lower_callsite(
       name : String, replay : ForceLowerReplayCallsite, bypass_inline_yield : Bool,
       requires_result : Bool = true, retained_pending : CallsiteArgs? = nil,
+      pending_call_target_context : String = "direct",
     ) : Bool
       existing_callsite = @pending_arg_types[name]?
       callsite = if retained_pending
@@ -119297,7 +119298,7 @@ module Adamas::HIR
           with_namespace_override_or_clear(replay.entry_namespace_override) do
             with_isolated_type_param_map(replay.entry_type_param_map) do
               force_lower_function_for_return_type(name, bypass_inline_yield: bypass_inline_yield,
-                requires_result: requires_result)
+                requires_result: requires_result, pending_call_target_context: pending_call_target_context)
             end
           end
         ensure
@@ -119314,6 +119315,24 @@ module Adamas::HIR
             @pending_arg_types.delete(name)
           end
         end
+      end
+    end
+
+    # The ordinary force can consume the pending arguments before suspending.
+    # The exact retry gets its original invocation from the call that owns it.
+    private def force_selected_source_value_result(
+      name : String, source : ForceLowerExactSourceBinding, bypass_inline_yield : Bool,
+      observation : {String, ForceLowerReplayCallsite}?,
+    ) : Bool
+      if observation && observation[0] == name && (observed_source = observation[1].exact_source_binding)
+        if same_force_lower_exact_source_binding?(source, observed_source)
+          return replay_force_lower_callsite(name, observation[1], bypass_inline_yield,
+            pending_call_target_context: "exact_source_value_result")
+        end
+      end
+      with_force_lower_exact_source(name, source) do
+        force_lower_function_for_return_type(name, bypass_inline_yield: bypass_inline_yield,
+          pending_call_target_context: "exact_source_value_result")
       end
     end
 
@@ -135062,13 +135081,9 @@ module Adamas::HIR
                                          @inline_yield_proc_depth > 0 ||
                                          !@inline_yield_name_stack.empty? ||
                                          @suppress_force_lower_return_type_depth > 0
-          materialized_source_result = with_force_lower_exact_source(mangled_method_name, source) do
-            force_lower_function_for_return_type(
-              mangled_method_name,
-              bypass_inline_yield: source_result_inline_context,
-              pending_call_target_context: "exact_source_value_result",
-            )
-          end
+          materialized_source_result = force_selected_source_value_result(
+            mangled_method_name, source, source_result_inline_context, source_call_observation,
+          )
           if materialized_source_result
             refreshed = get_function_return_type(
               mangled_method_name, return_def_arg_count, selected_return_def,
