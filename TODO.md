@@ -28968,11 +28968,9 @@ changes. No stdlib edits.
   `c31d3452d9629a80648d67d95bd236a61e225c3b10d6d904b5838816a87e2fdd`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (197.89s) and bundled 1.18.2 (203.61s). Neither run emits S2.
-- [ ] Prove when a direct inherited method can share its ancestor body
-  across macro expansions. A receiverless helper that expands
-  `instance_sizeof(typeof(self))` still yields 16 on a concrete 24-byte
-  subtype. The virtual receiver receipt does not participate in this
-  direct inherited call.
+- [x] Preserve the concrete receiver in direct inherited bodies when a
+  receiverless call can select a source macro. One inherited method now
+  expands `instance_sizeof(typeof(self))` using the layout of each subtype.
 
 ### Checked Nil returns in recursive source bodies (2026-11-20)
 
@@ -28990,3 +28988,19 @@ changes. No stdlib edits.
 - [ ] Prove result readiness in the SymbolCollector cycle with a
   result-dependent recursive edge. The independent-return case above
   does not settle such an edge.
+
+### Inherited source receiver for macro calls (2026-11-20)
+
+- Direct inherited body reuse identifies source macro calls from the owning
+  AST arena and the call shape before cloning the body. The reuse query
+  inspects macro definitions without evaluating their bodies. Receiver-sensitive
+  calls retain the concrete owner through separate body specializations.
+- The native fixture covers distinct subclass sizes, a macro override, named
+  arguments, repeated calls and a local with the same name as a macro.
+  Crystal 1.22.3 and lazy and eager Adamas produce matching output. The
+  previous binary builds the fixture and produces different output.
+- Fresh S1 → S2 at source seal
+  `0916b67a41bbaba3bfc758fd4ca19b09ab86e28439ef05231782011c0e3bc0b5`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (222.58s) and bundled 1.18.2 (223.60s). Both producer and source identities
+  are covered by the build receipts. Neither run produces S2.

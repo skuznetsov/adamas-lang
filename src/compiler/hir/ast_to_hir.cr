@@ -3688,10 +3688,10 @@ module Adamas::HIR
     # Pre-computed parent chains: owner → [parent1, parent2, ..., Object]
     # Eliminates repeated @class_info hash lookups during parent walks.
     @parent_chains : Hash(String, Array(String)) = {} of String => Array(String)
-    # "receiver\tselected source" → whether that receiver re-resolves a self
-    # dispatch of the selected inherited body. See
+    # {receiver, selected source, Def identity} → whether that receiver needs
+    # its own lowering of the selected inherited body. See
     # inherited_body_self_dispatch_differs_for_receiver?.
-    @inherited_self_dispatch_differs : Hash(String, Bool) = {} of String => Bool
+    @inherited_self_dispatch_differs = {} of {String, String, UInt64} => Bool
 
     # Functions that contain yield (candidates for inline)
     @yield_functions : Set(String)
@@ -4358,7 +4358,7 @@ module Adamas::HIR
       end
       return false unless stop_owner
 
-      cache_key = "#{receiver_owner}\t#{resolved_name}"
+      cache_key = {receiver_owner, resolved_name, resolved_def.object_id}
       cached = @inherited_self_dispatch_differs[cache_key]?
       return cached unless cached.nil?
       # A query re-entered while the walk runs sees the shared-body answer.
@@ -4386,9 +4386,10 @@ module Adamas::HIR
         body = def_node.body
         next unless body
 
-        arena = @function_def_arenas[name]? ||
-                @function_def_arenas[strip_type_suffix(name)]? ||
-                resolve_arena_for_def(def_node, @arena)
+        arena = source_method_declaration_arena(
+          def_node, @function_def_arenas[name]? || @function_def_arenas[strip_type_suffix(name)]? || @arena,
+        )
+        source_owner = parse_method_name(name).owner
         locals.clear
         calls.clear
         if params = def_node.params
@@ -4400,7 +4401,7 @@ module Adamas::HIR
         end
         body.each { |expr_id| collect_inherited_body_local_names(expr_id, arena, locals) }
         body.each do |expr_id|
-          return true if scan_inherited_body_receiver_uses(expr_id, arena, locals, calls)
+          return true if scan_inherited_body_receiver_uses(expr_id, arena, locals, calls, receiver_owner, source_owner)
         end
 
         calls.each do |call|
@@ -4459,17 +4460,20 @@ module Adamas::HIR
       end
     end
 
-    # Return true when the body needs the concrete receiver layout. Collect
-    # receiverless and `self.` calls for the transitive part of the walk.
+    # Return true when a layout query or macro needs the receiver context.
+    # Collect ordinary self calls for the transitive part of the walk.
     private def scan_inherited_body_receiver_uses(
       expr_id : Adamas::Compiler::Frontend::ExprId,
       arena : Adamas::Compiler::Frontend::ArenaLike,
       locals : Set(String),
       calls : Array(Tuple(String, Int32)),
+      receiver_owner : String,
+      source_owner : String,
     ) : Bool
       return false if expr_id.index < 0 || expr_id.index >= arena.size
 
       node = arena[expr_id]
+      receiverless_callee : ExprId? = nil
       case node
       when Adamas::Compiler::Frontend::SizeofNode
         return true if node.instance
@@ -4478,6 +4482,8 @@ module Adamas::HIR
         case callee
         when Adamas::Compiler::Frontend::IdentifierNode
           callee_name = identifier_name_text(callee, arena)
+          receiverless_callee = node.callee
+          return true if inherited_body_uses_macro?(callee_name, receiver_owner, source_owner, arena, node)
           calls << {callee_name, node.args.size} unless locals.includes?(callee_name)
         when Adamas::Compiler::Frontend::MemberAccessNode
           if arena[callee.object].is_a?(Adamas::Compiler::Frontend::SelfNode)
@@ -4486,7 +4492,10 @@ module Adamas::HIR
         end
       when Adamas::Compiler::Frontend::IdentifierNode
         identifier = identifier_name_text(node, arena)
-        calls << {identifier, 0} unless locals.includes?(identifier)
+        unless locals.includes?(identifier)
+          return true if inherited_body_uses_macro?(identifier, receiver_owner, source_owner, arena)
+          calls << {identifier, 0}
+        end
       when Adamas::Compiler::Frontend::MemberAccessNode
         if arena[node.object].is_a?(Adamas::Compiler::Frontend::SelfNode)
           calls << {member_access_name_text(node), 0}
@@ -4494,7 +4503,27 @@ module Adamas::HIR
       end
 
       Adamas::Compiler::Frontend::NodeDispatch.get_child_exprs(arena, expr_id).any? do |child_id|
-        scan_inherited_body_receiver_uses(child_id, arena, locals, calls)
+        # The callee token already contributed the original call shape.
+        child_id != receiverless_callee &&
+          scan_inherited_body_receiver_uses(child_id, arena, locals, calls, receiver_owner, source_owner)
+      end
+    end
+
+    private def inherited_body_uses_macro?(
+      name : String,
+      receiver_owner : String,
+      source_owner : String,
+      arena : Adamas::Compiler::Frontend::ArenaLike,
+      call : Adamas::Compiler::Frontend::CallNode? = nil,
+    ) : Bool
+      return false unless @source_macro_names.includes?(name)
+
+      args = call.try(&.args) || [] of ExprId
+      named_args = call.try(&.named_args)
+      # Even the same selected macro can expand differently under another
+      # receiver. Select by source shape without expanding it in this walk.
+      {receiver_owner, source_owner}.any? do |owner|
+        !!lookup_macro_entry_with_inheritance(name, owner, call_args: args, named_args: named_args, call_arena: arena)
       end
     end
 
@@ -8717,6 +8746,7 @@ module Adamas::HIR
     # Macro definitions retain declaration order. The selected AST node and
     # arena travel together so overload parameter metadata has the same owner.
     @macro_defs : Hash(String, Array({Adamas::Compiler::Frontend::MacroDefNode, Adamas::Compiler::Frontend::ArenaLike}))
+    @source_macro_names = Set(String).new
 
     # Class-level accessors (full method name -> entry)
     @class_accessor_entries : Hash(String, ClassAccessorEntry)
@@ -16720,10 +16750,14 @@ module Adamas::HIR
       # Match Crystal's ordered macro registry: a new signature is appended,
       # while a later declaration with the same signature replaces in place.
       if index = candidates.index { |(existing, _)| macro_signature_overrides?(node, existing) }
+        existing, existing_arena = candidates[index]
+        return if existing.same?(node) && existing_arena.same?(@arena)
         candidates[index] = {node, @arena.as(Adamas::Compiler::Frontend::ArenaLike)}
       else
         candidates << {node, @arena.as(Adamas::Compiler::Frontend::ArenaLike)}
       end
+      @source_macro_names << macro_name
+      @inherited_self_dispatch_differs.clear
     end
 
     def pre_register_class_scoped_macros(node : Adamas::Compiler::Frontend::ClassNode)
