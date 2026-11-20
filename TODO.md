@@ -28801,3 +28801,29 @@ changes. No stdlib edits.
   called with a String or the `Int32` metaclass. Crystal 1.22.3 rejects both.
   Replay admission checks the exact formal restrictions, but the original
   call must reject these arguments even when no replay is involved.
+
+## Reference subtypes in selected method bodies (2026-11-20)
+
+- [x] Preserve the concrete class of an admitted argument when a selected
+  method is checked. Sharing the declared parent body because the reference
+  ABI is identical can replace the argument type with its parent. This
+  rejected a valid assignment in `Crystal::EventLoop::Polling::PollDescriptor`.
+  Specialize only for a known class inheritance relation and a complete
+  argument vector. Overload restrictions still apply to the call.
+- The regression runs the accepted `Concrete` case and compares both
+  rejection points with Crystal 1.22.3. `Other` reaches the ivar check and
+  `Unrelated` fails call selection. The baseline rejects `Concrete` at
+  the ivar. Four adjacent HIR examples and the typed positional-splat
+  control pass. The full-prelude Symbol fixture now compiles and reaches
+  the separate missing-`Symbol#to_s` runtime body.
+- Fresh S1 → S2 for source seal
+  `55650627a0ea3733c59611005be47c986ac94545ab0df4afff492ba826f0e439`
+  reached the pending `CLI#run_check` result on both installed 1.22.3
+  (200.65s) and bundled 1.18.2 (203.27s). The pending specialization now
+  uses both `IO::FileDescriptor` arguments instead of the parent `IO`
+  arguments. Neither run produced S2.
+- [ ] Check instance vs. metaclass kind at ordinary call selection. The
+  baseline and this patch both accept `Descriptor.new.install(Concrete)`
+  in the no-prelude check even though Crystal requires a `LoopBase`
+  instance. Measure HIR variant growth where a body ignores its typed
+  reference parameter before considering ABI-level body coalescing.

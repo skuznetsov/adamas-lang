@@ -59534,7 +59534,16 @@ module Adamas::HIR
             declared_formal_transport = transport_declared_formals && call_type != TypeRef::VOID &&
               !param.is_splat && !param.is_double_splat &&
               declared_formals.any? { |formal| type_name_includes_param?(type_name, formal) }
+            # Reference classes share a pointer ABI, but the selected body
+            # still needs the exact admitted subtype for checks inside that
+            # body (for example assigning the parameter to a narrower ivar).
+            # Keep this on the selected declaration and require a proven class
+            # upcast; the exact target is source-bound below before lowering.
+            reference_subtype_transport = arg_types.all? { |actual| actual != TypeRef::VOID } &&
+                                          call_type != param_type &&
+                                          receiver_repair_class_upcast?(call_type, param_type)
             if declared_formal_transport ||
+               reference_subtype_transport ||
                should_use_exact_call_type_for_local_inference?(param_type, call_type) ||
                should_use_exact_call_type_for_annotation?(type_name, call_type) ||
                formatting_corridor_transport
