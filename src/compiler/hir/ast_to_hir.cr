@@ -68424,6 +68424,9 @@ module Adamas::HIR
     private def zero_sized_array_element_alignment(type : TypeRef, c_context : Bool) : Int32?
       return 1 if type == TypeRef::NIL
       descriptor = @module.get_type_descriptor(type) || return
+      if (descriptor.kind == TypeKind::Tuple || descriptor.kind == TypeKind::NamedTuple) && descriptor.type_params.empty?
+        return 1
+      end
       if count = Adamas::LayoutContract.static_array_count(descriptor.name)
         element = static_array_layout_element_type(descriptor.name, descriptor)
         return embedded_layout_alignment(element, c_context, Set(TypeRef).new) if count.zero?
@@ -68484,6 +68487,10 @@ module Adamas::HIR
         end
         if desc = @module.get_type_descriptor(type)
           if desc.kind == TypeKind::Tuple || desc.kind == TypeKind::NamedTuple
+            # Empty tuples have no fields or carrier bytes of their own. Keep
+            # their value alignment distinct from the pointer-carrier policy
+            # used for nonempty tuple slots.
+            return hir_tuple_storage_alignment(desc.type_params) if desc.type_params.empty?
             if inline_small_scalar_tuple
               return hir_tuple_storage_alignment(desc.type_params)
             end

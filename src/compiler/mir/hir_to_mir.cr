@@ -4037,9 +4037,14 @@ module Adamas
             tuple_layout = Adamas::LayoutContract.tuple_slot_layout(layout_elems)
             size = tuple_layout.size
             align = tuple_layout.align
+            empty_tuple_value = element_refs.empty?
 
             if existing_mir_type
-              if size > existing_mir_type.size
+              if empty_tuple_value
+                existing_mir_type.size = 0_u64
+                existing_mir_type.alignment = align
+                existing_mir_type.zero_sized_value_layout = true
+              elsif size > existing_mir_type.size
                 existing_mir_type.size = size
                 existing_mir_type.alignment = align
               end
@@ -4058,6 +4063,7 @@ module Adamas
                 align
               )
               if created_mir_type = @mir_module.type_registry.get(mir_ref)
+                created_mir_type.zero_sized_value_layout = true if empty_tuple_value
                 element_refs.each do |elem_ref|
                   elem_type = @mir_module.type_registry.get(elem_ref) || @mir_module.type_registry.get(TypeRef::POINTER)
                   created_mir_type.add_element_type(elem_type) if elem_type

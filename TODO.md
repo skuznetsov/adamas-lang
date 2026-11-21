@@ -36,6 +36,26 @@
   1.22.3 (211.21s) and bundled stdlib 1.18.2
   (207.64s). Neither run produces S2.
 
+### Zero-byte storage for empty structural tuples
+
+- [x] Match Crystal's zero-byte, byte-aligned value layout for exact
+  `Tuple()` and `NamedTuple()`. HIR field and fixed-array layout uses
+  that geometry. MIR tuple registration keeps zero-byte storage explicit
+  even when an existing registry entry would otherwise retain its carrier.
+- Crystal 1.22.3 and lazy and eager HIR agree on scalar sizes, fixed-array
+  sizes, class instance size, field offsets, and neighboring byte values.
+  The previous compiler allocates eight bytes for each fixed array and
+  places the class fields at different offsets. Nonempty tuple and nominal
+  zero-size struct controls pass.
+- [ ] Validate dynamic empty-tuple allocation, pointer stride, and array
+  operations. The exploratory fixture stops at an unsupported `AsmNode`
+  with the installed prelude and at an unresolved `Tuple` without the
+  prelude before reaching those operations.
+- Fresh S1-to-S2 runs at source seal
+  `8d93858590d0c08834042f25133b8a94a02497957b1db8c3bfe10f1a79c17045`
+  reach the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (226.30s) and bundled stdlib 1.18.2 (237.23s). Neither produces S2.
+
 ### String interpolation expression and delimiter ownership
 
 - [x] Parse the entire interpolation payload as an expression with assignment
