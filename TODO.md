@@ -29166,3 +29166,21 @@ changes. No stdlib edits.
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (204.85s) and bundled 1.18.2 (205.55s). Neither run produces S2.
 - [ ] Qualify platform-specific by-value FFI call and result ABI for C unions.
+
+### Zero-length StaticArray layout (2026-11-20)
+
+- [x] Distinguish a resolved count of zero from an unresolved layout.
+  HIR uses the resolved element type to determine embedded alignment.
+  MIR preserves the field address and pointer stride without accessing
+  storage for an empty value.
+- The no-prelude differential agrees with Crystal 1.22.3 in lazy and eager
+  HIR on sizes, offsets, neighboring values, and typed pointer operations.
+  It also rejects recursively embedded values at zero count. The strict
+  instance-size suite (34 rejected operands), zero-size Nil fields,
+  nonempty tuple StaticArray fields, and C union controls pass.
+- Fresh S1 → S2 at source seal
+  `8992620bc3af5b834c3ab4c7b89bbb1b47fcec1b6cdedeb71107eb24318278f4`
+  stops at the existing pending `CLI#run_check` result on installed
+  1.22.3 (200.61s) and bundled 1.18.2 (211.12s). Neither run produces S2.
+- [ ] Verify empty Proc and applied Pointer element arrays together with
+  their native field alignment and typed access contracts.

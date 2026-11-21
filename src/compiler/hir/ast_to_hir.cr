@@ -67620,7 +67620,7 @@ module Adamas::HIR
         end
         # Check for StaticArray(T, N) by type name
         if type_name.starts_with?("StaticArray(")
-          if sa_size = compute_static_array_byte_size(type_name, c_context)
+          if sa_size = compute_static_array_byte_size(type, type_name, c_context)
             return sa_size
           end
         end
@@ -67747,7 +67747,7 @@ module Adamas::HIR
       end
 
       if type_name.starts_with?("StaticArray(")
-        if sa_size = compute_static_array_byte_size(type_name)
+        if sa_size = compute_static_array_byte_size(type, type_name)
           return sa_size
         end
       end
@@ -67983,18 +67983,11 @@ module Adamas::HIR
     end
 
     # Compute byte size of StaticArray(T, N) from its type name
-    private def compute_static_array_byte_size(type_name : String, c_context : Bool = false) : Int32?
-      paren_start = type_name.index('(')
-      return nil unless paren_start
-      inner = type_name[(paren_start + 1)..-2] # Remove "StaticArray(" and ")"
-      # Split on last comma to separate element type from count
-      last_comma = inner.rindex(',')
-      return nil unless last_comma
-      elem_type_name = inner[0, last_comma].strip
-      count_str = inner[(last_comma + 1)..].strip
-      count = count_str.to_i?
-      return nil unless count
-      elem_type_ref = type_ref_for_name(elem_type_name)
+    private def compute_static_array_byte_size(type : TypeRef, type_name : String, c_context : Bool = false) : Int32?
+      count = Adamas::LayoutContract.static_array_count(type_name)
+      return nil unless count && count <= Int32::MAX.to_u64
+      return 0 if count.zero?
+      elem_type_ref = static_array_layout_element_type(type_name, @module.get_type_descriptor(type))
       # Primitive tuples in the array use their container stride. The field
       # carrier rule would widen a small tuple to the size of a pointer.
       elem_size = if !c_context && hir_primitive_tuple_type?(elem_type_ref)
@@ -68003,7 +67996,7 @@ module Adamas::HIR
                     field_storage_size(elem_type_ref, c_context)
                   end
       return nil if elem_size <= 0
-      count * elem_size
+      count.to_i * elem_size
     end
 
     # Get natural alignment for a type (matches LLVM ABI alignment rules)
@@ -68045,7 +68038,7 @@ module Adamas::HIR
             return pointer_word_bytes_i32 if tuple_size <= pointer_word_bytes_i32
             return hir_tuple_storage_alignment(desc.type_params)
           elsif desc.name.starts_with?("StaticArray(")
-            if elem_align = static_array_element_alignment(desc.name, c_context)
+            if elem_align = static_array_element_alignment(desc, c_context)
               return elem_align
             end
           elsif desc.kind.struct?
@@ -68070,16 +68063,14 @@ module Adamas::HIR
     # In `lib` blocks, StaticArray(Char, N) must follow C `char[]` alignment of 1,
     # not Crystal's Char alignment of 4. Without this, C structs with trailing
     # char arrays (e.g. dirent.d_name) would be padded incorrectly.
-    private def static_array_element_alignment(type_name : String, c_context : Bool) : Int32?
-      paren_start = type_name.index('(')
-      return nil unless paren_start
-      inner = type_name[(paren_start + 1)..-2]
-      last_comma = inner.rindex(',')
-      return nil unless last_comma
-      elem_type_name = inner[0, last_comma].strip
-      elem_type_ref = type_ref_for_name(elem_type_name)
+    private def static_array_element_alignment(descriptor : TypeDescriptor, c_context : Bool) : Int32?
+      count = Adamas::LayoutContract.static_array_count(descriptor.name) || return
+      elem_type_ref = static_array_layout_element_type(descriptor.name, descriptor)
+      # Even with no element bytes, LLVM arrays retain the embedded element's
+      # alignment. The element's value carrier cannot determine this geometry.
+      return embedded_layout_alignment(elem_type_ref, c_context, Set(TypeRef).new) if count.zero?
+
       unless c_context
-        return nil unless inner[(last_comma + 1)..].strip.to_i?.try(&.positive?)
         if hir_primitive_tuple_type?(elem_type_ref)
           descriptor = @module.get_type_descriptor(elem_type_ref).not_nil!
           return hir_tuple_storage_alignment(descriptor.type_params)
@@ -68087,6 +68078,68 @@ module Adamas::HIR
         return nil unless elem_type_ref.primitive? && elem_type_ref != TypeRef::NIL && elem_type_ref != TypeRef::VOID
       end
       type_alignment(elem_type_ref, c_context)
+    end
+
+    # The descriptor owns the resolved element identity. Legacy name-only
+    # lookups start from the root so the caller's scope cannot rebind it.
+    private def static_array_layout_element_type(type_name : String, descriptor : TypeDescriptor?) : TypeRef
+      if element = descriptor.try { |desc| desc.type_params.first? }
+        return element
+      end
+      comma = type_name.rindex(',').not_nil!
+      canonical_bound_type_ref(type_name["StaticArray(".size...comma].strip)
+    end
+
+    private def embedded_layout_alignment(type : TypeRef, c_context : Bool, active : Set(TypeRef)) : Int32
+      return type_alignment(type, c_context) if type.primitive?
+      desc = @module.get_type_descriptor(type)
+      return type_alignment(type, c_context) unless desc
+      return 1 if desc.name == "NoReturn"
+      return 4 if desc.name.ends_with?(".class") || desc.name.ends_with?(".metaclass")
+      if enum_base = enum_base_type_for_ref(type)
+        return type_alignment(enum_base, c_context)
+      end
+
+      unless active.add?(type)
+        raise LoweringError.new("recursive embedded value layout for #{desc.name}")
+      end
+      begin
+        if desc.kind.tuple? || desc.kind.named_tuple?
+          return desc.type_params.reduce(1) do |alignment, element|
+            Math.max(alignment, embedded_layout_alignment(element, c_context, active))
+          end
+        end
+        if desc.kind.union?
+          variants = union_registration_from_sidecar(type).try(&.source_variant_types)
+          return pointer_word_bytes_i32 unless variants
+          return variants.reduce(pointer_word_bytes_i32) do |alignment, variant|
+            Math.max(alignment, embedded_layout_alignment(variant, c_context, active))
+          end
+        end
+        if Adamas::LayoutContract.static_array_count(desc.name)
+          element = static_array_layout_element_type(desc.name, desc)
+          return embedded_layout_alignment(element, c_context, active)
+        end
+        info = @class_info_by_type_id[type.id]? || @class_info[desc.name]?
+        if !info && desc.kind.struct?
+          # Use the existing layout dependency and on-demand materialization
+          # path for concrete generic struct elements.
+          type_size(type, c_context)
+          info = @class_info_by_type_id[type.id]? || @class_info[desc.name]?
+        end
+        return type_alignment(type, c_context) unless info && info.is_struct
+        return 1 if @packed_lib_structs.includes?(info.name)
+
+        # ClassInfo's struct alignment measures the current runtime field slots.
+        # Embedded array elements use their declared fields instead. The final
+        # ivar realignment pass will revisit provisional member lists.
+        c_fields = @lib_structs.includes?(info.name)
+        info.ivars.reduce(1) do |alignment, ivar|
+          Math.max(alignment, embedded_layout_alignment(ivar.type, c_fields, active))
+        end
+      ensure
+        active.delete(type)
+      end
     end
 
     # Generic fields keep Nil in a pointer-sized carrier. Reference-class ivar
@@ -135037,8 +135090,13 @@ module Adamas::HIR
         if is_pointer_type
           # Determine element size from pointer type
           recv_name = recv_type_desc.try(&.name) || "Pointer(Void)"
-          elem_type = pointer_element_type(recv_name)
-          elem_size = pointer_element_storage_size(elem_type)
+          elem_type = recv_type_desc.try { |desc| desc.type_params.first? } || pointer_element_type(recv_name)
+          elem_name = get_type_name_from_ref(elem_type)
+          elem_size = if Adamas::LayoutContract.static_array_count(elem_name) == 0_u64
+                        0
+                      else
+                        pointer_element_storage_size(elem_type)
+                      end
 
           # For copy_from/move_from: dest=self, src=arg[0], count=arg[1]
           # For copy_to/move_to:     dest=arg[0], src=self, count=arg[1]

@@ -4059,7 +4059,7 @@ module Adamas
           next unless elem_type = @mir_module.type_registry.get(convert_type(element_ref))
           next unless small_scalar_tuple_type?(elem_type)
 
-          count = static_array_count_from_name(desc.name)
+          next unless count = Adamas::LayoutContract.static_array_count(desc.name)
           next unless count > 0_u64 && count <= UInt64::MAX // elem_type.size
 
           @mir_module.type_registry.create_type_with_id(
@@ -4136,7 +4136,7 @@ module Adamas
             elem_type = desc.type_params.first?.try { |ref| @mir_module.type_registry.get(convert_type(storage_hir_type_ref(ref, type_descriptors))) }
             elem_size = container_elem_storage_size_u64(elem_type)
             elem_align = container_elem_alignment_u32(elem_type)
-            count = static_array_count_from_name(desc.name)
+            count = Adamas::LayoutContract.static_array_count(desc.name) || 0_u64
             {elem_size * count, elem_align}
           else
             {24_u64, pointer_word_align_u32}
@@ -4448,28 +4448,19 @@ module Adamas
         pointer_word_align_u32
       end
 
-      private def static_array_count_from_name(type_name : String) : UInt64
-        if match = type_name.match(/StaticArray\(.+,\s*(\d+)\)/)
-          return match[1].to_u64
-        end
-        0_u64
-      end
-
       # Inline byte size of a StaticArray(T, N) value = element-storage-size(T) * N.
       # StaticArray MIR registry entries are created by register_class_types as
       # zero-sized Structs (ClassInfo#size is 0 — StaticArray has no ivars), so the
       # value size must be derived from the type name. This is the single source for
       # that computation, shared by the Alloc size path and the FieldSet memcopy so
-      # they never disagree. Returns 0 when the name is not a StaticArray.
-      private def static_array_storage_size_from_name(type_name : String) : UInt64
-        if m = type_name.match(/StaticArray\((.+),\s*(\d+)\)/)
-          elem_name = m[1].strip
-          count = m[2].to_u64
-          elem_type = @mir_module.type_registry.get_by_name(elem_name)
-          elem_size = container_elem_storage_size_u64(elem_type)
-          return elem_size * count
-        end
-        0_u64
+      # they never disagree. An unresolved type has no known byte count.
+      private def static_array_storage_size_from_name(type_name : String) : UInt64?
+        count = Adamas::LayoutContract.static_array_count(type_name) || return
+        return 0_u64 if count.zero?
+        comma = type_name.rindex(',').not_nil!
+        elem_name = type_name["StaticArray(".size...comma].strip
+        elem_type = @mir_module.type_registry.get_by_name(elem_name)
+        container_elem_storage_size_u64(elem_type) * count
       end
 
       # Create function stub with params and return type (no body)
@@ -5503,6 +5494,7 @@ module Adamas
         mir_type_ref = convert_type(alloc.type)
         mir_type_name = @mir_module.type_registry.get(mir_type_ref).try(&.name) || ""
         hir_type_name = @hir_module.get_type_descriptor(alloc.type).try(&.name) || ""
+        empty_static_array = Adamas::LayoutContract.static_array_count(hir_type_name) == 0_u64
 
         # StaticArray(T, N) via unresolved MIR name path (mir_type_name == "") can
         # be lowered incorrectly to tiny raw allocs. Re-route only that unresolved
@@ -5511,7 +5503,7 @@ module Adamas
         # For resolved StaticArray types keep raw allocation path; some code paths
         # (for example inline StaticArray ivars) expect direct element-buffer
         # semantics and are corrupted if we materialize an Array object here.
-        if alloc.constructor_args.empty? && mir_type_name.empty?
+        if !empty_static_array && alloc.constructor_args.empty? && mir_type_name.empty?
           static_array_name = hir_type_name
           if match = static_array_name.match(/^StaticArray\((.+),\s*(\d+)\)$/)
             elem_name = match[1].strip
@@ -5548,10 +5540,12 @@ module Adamas
         # Fix StaticArray size: if type is StaticArray but size is 0, compute from name
         # using container storage ABI (non-inline elements occupy pointer-sized slots).
         # Shared with the FieldSet memcopy path via static_array_storage_size_from_name.
-        if alloc_size == 0
+        if empty_static_array
+          # An empty inline value can still have its address taken.
+          alloc_size = 0_u64
+        elsif alloc_size == 0
           type_name = mir_type_name.empty? ? hir_type_name : mir_type_name
-          alloc_size = static_array_storage_size_from_name(type_name)
-          alloc_size = pointer_word_bytes_u64 if alloc_size == 0
+          alloc_size = static_array_storage_size_from_name(type_name) || pointer_word_bytes_u64
         end
 
         # Create allocation with proper size
@@ -6525,7 +6519,9 @@ module Adamas
                         else
                           hir_type_inline_size(field_hir_type).to_u64
                         end
-          if struct_size > 0
+          # A known empty StaticArray has an address but no writable bytes.
+          return value if is_static_array && struct_size == 0_u64
+          if struct_size && struct_size > 0
             if Adamas::LayoutProbe.enabled?
               probe_field_event("lower_field_store.memcopy", "field-set", "producer",
                 field_hir_type, "InlineBytes", struct_size.to_i64)
@@ -6897,8 +6893,9 @@ module Adamas
         desc.type_params.first?
       end
 
-      private def pointer_element_is_nil?(pointer_hir_type : Adamas::HIR::TypeRef?) : Bool
-        pointer_element_hir_type(pointer_hir_type) == HIR::TypeRef::NIL
+      private def hir_zero_length_static_array?(type : HIR::TypeRef?) : Bool
+        return false unless type && (descriptor = @hir_module.get_type_descriptor(type))
+        Adamas::LayoutContract.static_array_count(descriptor.name) == 0_u64
       end
 
       # ─────────────────────────────────────────────────────────────────────────
@@ -11986,14 +11983,14 @@ module Adamas
       private def lower_pointer_load(load : HIR::PointerLoad) : ValueId
         builder = @builder.not_nil!
         ptr = get_value(load.pointer)
+        pointer_type = @hir_value_types[load.pointer]?
+        pointee = pointer_element_hir_type(pointer_type)
 
-        # Pointer(Nil) has no element bytes. Return typed nil directly instead
-        # of issuing a zero-sized/void load through a possibly one-past address.
-        if pointer_element_is_nil?(@hir_value_types[load.pointer]?)
+        if pointee == HIR::TypeRef::NIL || hir_zero_length_static_array?(pointee)
           # The HIR instructions producing pointer/index already ran. Resolve
           # their values before suppressing the zero-byte memory operation.
           load.index.try { |idx| get_value(idx) }
-          return builder.const_nil_typed(convert_type(load.type))
+          return pointee == HIR::TypeRef::NIL ? builder.const_nil_typed(convert_type(load.type)) : ptr
         end
 
         result_type = convert_type(load.type)
@@ -12001,8 +11998,8 @@ module Adamas
         if idx = load.index
           # ptr[idx] - GEP then load (or pass address for C lib struct elements)
           index = get_value(idx)
-          elem_mir = pointer_element_mir_type(@hir_value_types[load.pointer]?) || convert_type(load.type)
-          elem_hir = pointer_element_hir_type(@hir_value_types[load.pointer]?) || load.type
+          elem_mir = pointer_element_mir_type(pointer_type) || convert_type(load.type)
+          elem_hir = pointee || load.type
           elem_size = if pointer_element_is_lib_struct?(elem_hir)
                         require_lib_struct_byte_size(elem_hir)
                       elsif hir_type_is_inline_pointer_tuple?(elem_hir)
@@ -12052,10 +12049,12 @@ module Adamas
 
         ptr = get_value(store.pointer)
         val = get_value(store.value)
+        pointer_type = @hir_value_types[store.pointer]?
+        pointee = pointer_element_hir_type(pointer_type)
 
-        # Pointer(Nil) has no element bytes. Preserve the expression result but
-        # do not turn its one-past field address into a physical store.
-        if pointer_element_is_nil?(@hir_value_types[store.pointer]?)
+        # Preserve the expression result without storing through a possibly
+        # one-past pointer to a zero-byte value.
+        if pointee == HIR::TypeRef::NIL || hir_zero_length_static_array?(pointee)
           store.index.try { |idx| get_value(idx) }
           return val
         end
@@ -12063,7 +12062,7 @@ module Adamas
         # Element stride must come from pointer type (Pointer(T)), not value type.
         # Value type can be alias/wrapper (e.g. Hash::Entry vs Entry) and produce
         # wrong GEP scaling.
-        pointer_elem_type = pointer_element_mir_type(@hir_value_types[store.pointer]?)
+        pointer_elem_type = pointer_element_mir_type(pointer_type)
         # Pointer(Void) deliberately has no storage element type.  Once HIR has
         # selected that arm as the explicit raw-byte store fallback, stride and
         # field ABI must come from the value being written (e.g. ptr[0] = i32),
@@ -12078,7 +12077,7 @@ module Adamas
         if idx = store.index
           # ptr[idx] = val - GEP then store or memcpy for inline C lib structs
           index = get_value(idx)
-          elem_hir = pointer_element_hir_type(@hir_value_types[store.pointer]?) || @hir_value_types[store.value]?
+          elem_hir = pointee || @hir_value_types[store.value]?
           if elem_hir && pointer_element_is_lib_struct?(elem_hir)
             sz = require_lib_struct_byte_size(elem_hir)
             gep = builder.gep_dynamic(ptr, index, elem_type, sz)
@@ -12103,7 +12102,7 @@ module Adamas
           end
         else
           # ptr.value = val - direct store
-          elem_hir = pointer_element_hir_type(@hir_value_types[store.pointer]?) || @hir_value_types[store.value]? || store.type
+          elem_hir = pointee || @hir_value_types[store.value]? || store.type
           if elem_hir && pointer_element_is_lib_struct?(elem_hir)
             sz = require_lib_struct_byte_size(elem_hir)
             builder.memcopy(ptr, val, sz)
@@ -12143,6 +12142,8 @@ module Adamas
 
         ptr = get_value(add.pointer)
         offset = get_value(add.offset)
+        return ptr if hir_zero_length_static_array?(add.element_type)
+
         elem_type = convert_type(add.element_type)
         elem_size = add.element_byte_size
         if elem_size == 0_u64

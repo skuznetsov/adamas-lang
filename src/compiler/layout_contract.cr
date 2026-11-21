@@ -32,6 +32,13 @@ module Adamas
     # carrier-pointer alignment (kills the llvm hardcoded-8 align divergence).
     POINTER_WORD_ALIGN = MIR::TARGET_POINTER_ALIGN_U32
 
+    # A zero element count is a concrete layout, unlike an unresolved count.
+    def self.static_array_count(name : String) : UInt64?
+      return unless name.starts_with?("StaticArray(") && name.ends_with?(')')
+      comma = name.rindex(',') || return
+      name[(comma + 1)...-1].strip.to_u64?
+    end
+
     # Representation taxonomy (matches LayoutProbe storage column / SDD §2).
     enum Repr
       InlineBytes      # value bytes live at the slot itself (slot == value_size)
