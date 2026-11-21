@@ -329,6 +329,37 @@ module LayoutSplatUse
   end
 end
 
+module LayoutAliasSplatDeclaration
+  class Pair(A, B)
+    def initialize(@first : A, @second : B)
+    end
+  end
+
+  class Holder(T)
+    def initialize(@value : T)
+    end
+  end
+
+  alias Expanded = Pair(*Tuple(Int64), UInt8)
+  alias ExpandedChain = Expanded
+  alias ForwardChain = Later
+  alias Later = Pair(*Tuple(Int64), UInt8)
+  alias Nested = Pair(Tuple(*Tuple(Int64, UInt8)), Bool)
+  alias Wrapped = Holder(Expanded)
+end
+
+module LayoutAliasSplatUse
+  # This same short name must not capture the class selected by the alias RHS.
+  class Pair(Only)
+    def initialize(@value : Only)
+    end
+  end
+
+  def self.expanded_bytes
+    instance_sizeof(::LayoutAliasSplatDeclaration::Expanded)
+  end
+end
+
 class LayoutFormalOwner(T)
   class Hash(Only)
     @wide : Int64 = 0_i64
@@ -403,6 +434,12 @@ LibC.exit(87) unless instance_sizeof(LayoutSplatPair(*{Int64, UInt8})) == 16
 LibC.exit(88) unless instance_sizeof(LayoutSplatPair(*{UInt8, Int64})) == 8
 LibC.exit(89) unless LayoutSplatUse.bytes == 16
 LibC.exit(90) unless instance_sizeof(Box((-> LayoutSplatPair(*{Int64, UInt8})))) == instance_sizeof(Box(Proc(LayoutSplatPair(Int64, UInt8))))
+LibC.exit(91) unless instance_sizeof(::LayoutAliasSplatDeclaration::Expanded) == instance_sizeof(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8))
+LibC.exit(92) unless instance_sizeof(::LayoutAliasSplatDeclaration::ExpandedChain) == instance_sizeof(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8))
+LibC.exit(93) unless instance_sizeof(::LayoutAliasSplatDeclaration::Nested) == instance_sizeof(::LayoutAliasSplatDeclaration::Pair(Tuple(::Int64, ::UInt8), ::Bool))
+LibC.exit(94) unless instance_sizeof(::LayoutAliasSplatDeclaration::Wrapped) == instance_sizeof(::LayoutAliasSplatDeclaration::Holder(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8)))
+LibC.exit(95) unless LayoutAliasSplatUse.expanded_bytes == instance_sizeof(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8))
+LibC.exit(96) unless instance_sizeof(::LayoutAliasSplatDeclaration::ForwardChain) == instance_sizeof(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8))
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24
@@ -582,7 +619,11 @@ reject alias_template_arity 'LibC.exit(instance_sizeof(BoxTemplateChain(Int32, U
 reject nongeneric_application 'LibC.exit(instance_sizeof(String(Int32)))' "$wrong_arity|not a generic type"
 reject applied_alias_arguments 'LibC.exit(instance_sizeof(ColdBox(UInt8)))' 'already applied type alias|not a generic type'
 reject applied_array_alias_arguments 'LibC.exit(instance_sizeof(AppliedLayoutArray(UInt8)))' 'already applied type alias|not a generic type'
+reject alias_splat_raw_arity $'alias InvalidLayoutAliasSplatArity = LayoutAliasSplatDeclaration::Pair(*Tuple(Int64, UInt8))\nLibC.exit(instance_sizeof(InvalidLayoutAliasSplatArity))' "$wrong_arity"
+reject alias_splat_formal_global_collision $'class T\nend\nclass AliasFormalPair(A, B)\nend\nclass AliasFormalOwner(T)\n  alias Expanded = AliasFormalPair(*Tuple(T), UInt8)\nend\nLibC.exit(instance_sizeof(AliasFormalOwner::Expanded))' 'undefined constant T'
 reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
+reject alias_splat_formal_nested_collision $'class AliasNestedPair(A, B)\nend\nclass AliasNestedFormal(T)\n  class T\n  end\n  alias Expanded = AliasNestedPair(*Tuple(T), UInt8)\nend\nLibC.exit(instance_sizeof(AliasNestedFormal::Expanded))' 'undefined constant T'
+
 reject splat_non_tuple 'LibC.exit(instance_sizeof(::Hash(*Int32, UInt8)))' 'splat must be a Tuple'
 reject splat_unknown_child 'LibC.exit(instance_sizeof(::Hash(*Tuple(MissingLayoutSplatType, UInt8))))' 'undefined constant'
 reject splat_non_tuple_bound 'LibC.exit(LayoutFormalOwner(Int32).splatted_bytes)' 'splat must be a Tuple'

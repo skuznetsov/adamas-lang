@@ -3893,6 +3893,7 @@ module Adamas::HIR
     @declaration_macro_constant_sources = {} of String => Tuple(ExprId, Adamas::Compiler::Frontend::ArenaLike, Array(Int32))
     @source_annotation_orders = {} of String => Array(Int32)
     @source_annotation_aliases = {} of String => Tuple(String, String, Array(Int32))
+    @instance_layout_alias_declaration = false
     @source_class_declarations = {} of String => SourceClassDeclaration
     @source_enum_orders = {} of String => Array(Int32)
     @bound_allocator_targets = {} of Tuple(String, Adamas::Compiler::Frontend::DefNode, Adamas::Compiler::Frontend::ArenaLike) => String
@@ -10166,6 +10167,7 @@ module Adamas::HIR
       @declaration_macro_constant_sources.clear
       @source_annotation_orders.clear
       @source_annotation_aliases.clear
+      @instance_layout_alias_declaration = false
       @source_class_declarations.clear
       @source_enum_orders.clear
       @bound_allocator_targets = {} of Tuple(String, Adamas::Compiler::Frontend::DefNode, Adamas::Compiler::Frontend::ArenaLike) => String
@@ -18962,8 +18964,9 @@ module Adamas::HIR
     end
 
     private def source_annotation_path(
-      name : String, owner : String, before : Array(Int32), aliases : Set(String),
+      name : String, owner : String, before : Array(Int32)?, aliases : Set(String),
       allow_generic_application : Bool = false,
+      return_final_binding : Bool = false,
     ) : String?
       if allow_generic_application
         name = split_generic_base_and_args(name).try(&.base) || name
@@ -18989,16 +18992,17 @@ module Adamas::HIR
         namespace = source_annotation_alias_target(binding, before, aliases, allow_generic_application) || return nil
         binding = source_annotation_member(namespace, part, before, Set(String).new) || return nil
       end
+      return binding if return_final_binding
       source_annotation_alias_target(binding, before, aliases, allow_generic_application)
     end
 
     private def source_annotation_alias_target(
-      binding : String, before : Array(Int32), aliases : Set(String),
+      binding : String, before : Array(Int32)?, aliases : Set(String),
       allow_generic_application : Bool = false,
     ) : String?
       entry = @source_annotation_aliases[binding]? || return binding
       target, declaration_owner, order = entry
-      return binding unless source_declaration_order_after?(before, order)
+      return binding if before && !source_declaration_order_after?(before, order)
       return nil unless aliases.add?(binding)
       begin
         source_annotation_path(target, declaration_owner, before, aliases, allow_generic_application)
@@ -19008,7 +19012,7 @@ module Adamas::HIR
     end
 
     private def source_annotation_member(
-      owner : String, name : String, before : Array(Int32), visited : Set(String),
+      owner : String, name : String, before : Array(Int32)?, visited : Set(String),
       lookup_self : Bool = false,
     ) : String?
       owner = strip_generics_simple(owner)
@@ -19022,13 +19026,13 @@ module Adamas::HIR
           return match
         end
       end
-      if parent = source_annotation_parent(owner, before)
+      if parent = source_annotation_parent(owner)
         return source_annotation_member(parent, name, before, visited)
       end
       nil
     end
 
-    private def source_annotation_parent(owner : String, before : Array(Int32)) : String?
+    private def source_annotation_parent(owner : String) : String?
       if parent = parent_name_for_hierarchy_lookup(owner)
         return parent
       end
@@ -19069,12 +19073,13 @@ module Adamas::HIR
       parent
     end
 
-    private def source_annotation_binding_visible?(name : String, before : Array(Int32)) : Bool
+    private def source_annotation_binding_visible?(name : String, before : Array(Int32)?) : Bool
       return true if name == "Packed"
       order = @source_annotation_orders[name]? || @source_annotation_aliases[name]?.try(&.[2]) ||
               @declaration_macro_namespace_orders[name]? || @source_enum_orders[name]? ||
               @declaration_macro_constant_sources[name]?.try(&.[2])
-      order ? source_declaration_order_after?(before, order) : false
+      return false unless order
+      before.nil? || source_declaration_order_after?(before, order)
     end
 
     private def debug_lib_member_label(node : AstNode) : String
@@ -100686,22 +100691,71 @@ module Adamas::HIR
       owner_name : String?,
       node : Adamas::Compiler::Frontend::Node,
       depth : Int32 = 0,
+      active_source_aliases : Set(String) = Set(String).new,
     ) : String
-      return source_name unless source_name.includes?('*')
       if depth > 64
         raise LoweringError.new("recursive instance_sizeof type splat #{source_name}", node)
       end
 
+      if binding = source_layout_source_alias_binding(source_name, owner_name)
+        if source = @source_annotation_aliases[binding]?
+          unless active_source_aliases.add?(binding)
+            raise LoweringError.new("recursive instance_sizeof type alias #{binding}", node)
+          end
+          begin
+            target, declaration_owner, _ = source
+            declaration_owner_name = declaration_owner.empty? ? nil : declaration_owner
+            expanded_alias = with_canonical_type_scope do
+              with_namespace_override_or_clear(declaration_owner_name) do
+                with_instance_layout_alias_declaration do
+                  validate_source_type_annotation!(
+                    target,
+                    declaration_owner_name,
+                    node,
+                    use: SourceTypeAnnotationUse::LayoutOperand,
+                  )
+                  expanded_target = expand_instance_layout_type_splats(
+                    target,
+                    declaration_owner_name,
+                    node,
+                    depth + 1,
+                    active_source_aliases,
+                  )
+                  if expanded_target != target
+                    validate_source_type_annotation!(
+                      expanded_target,
+                      declaration_owner_name,
+                      node,
+                      use: SourceTypeAnnotationUse::LayoutOperand,
+                    )
+                    normalized = normalize_declared_type_name(
+                      expanded_target,
+                      specialize_bare_generics: false,
+                    )
+                    root_anchored_canonical_type_name(normalized)
+                  else
+                    target
+                  end
+                end
+              end
+            end
+            return expanded_alias unless expanded_alias == target
+          ensure
+            active_source_aliases.delete(binding)
+          end
+        end
+      end
+
       name = normalize_tuple_literal_type_name(strip_fully_grouped_type_name(source_name.strip))
       if sugar = static_array_sugar_type_name(name)
-        expanded = expand_instance_layout_type_splats(sugar, owner_name, node, depth + 1)
+        expanded = expand_instance_layout_type_splats(sugar, owner_name, node, depth + 1, active_source_aliases)
         return expanded == sugar ? source_name : expanded
       end
 
       union_members = split_union_type_name(name)
       if union_members.size > 1
         expanded_members = union_members.map do |member|
-          expand_instance_layout_type_splats(member, owner_name, node, depth + 1)
+          expand_instance_layout_type_splats(member, owner_name, node, depth + 1, active_source_aliases)
         end
         return expanded_members == union_members ? source_name : expanded_members.join(" | ")
       end
@@ -100709,7 +100763,7 @@ module Adamas::HIR
       {".metaclass", ".class", "?", "*"}.each do |suffix|
         next unless name.ends_with?(suffix)
         base = name.byte_slice(0, name.bytesize - suffix.bytesize)
-        expanded = expand_instance_layout_type_splats(base, owner_name, node, depth + 1)
+        expanded = expand_instance_layout_type_splats(base, owner_name, node, depth + 1, active_source_aliases)
         return source_name if expanded == base
         expanded = "(#{expanded})" if has_top_level_union_separator?(expanded)
         return "#{expanded}#{suffix}"
@@ -100722,21 +100776,52 @@ module Adamas::HIR
         argument = raw_argument.strip
         if argument.starts_with?("*")
           splat_operand = strip_fully_grouped_type_name(argument.byte_slice(1, argument.bytesize - 1).strip)
-          expanded_operand = expand_instance_layout_type_splats(splat_operand, owner_name, node, depth + 1)
+          expanded_operand = expand_instance_layout_type_splats(splat_operand, owner_name, node, depth + 1, active_source_aliases)
           splat_arguments = instance_layout_tuple_splat_arguments(expanded_operand, owner_name, node)
           expanded_arguments.concat(splat_arguments)
           changed = true
         elsif generic.base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
-          expanded_value = expand_instance_layout_type_splats(entry[1], owner_name, node, depth + 1)
+          expanded_value = expand_instance_layout_type_splats(entry[1], owner_name, node, depth + 1, active_source_aliases)
           expanded_arguments << (expanded_value == entry[1] ? argument : "#{entry[0]}: #{expanded_value}")
           changed ||= expanded_value != entry[1]
         else
-          expanded = expand_instance_layout_type_splats(argument, owner_name, node, depth + 1)
+          expanded = expand_instance_layout_type_splats(argument, owner_name, node, depth + 1, active_source_aliases)
           expanded_arguments << expanded
           changed ||= expanded != argument
         end
       end
       changed ? "#{generic.base}(#{expanded_arguments.join(", ")})" : source_name
+    end
+
+    private def source_layout_source_alias_binding(
+      source_name : String,
+      owner_name : String?,
+    ) : String?
+      name = strip_fully_grouped_type_name(source_name.strip)
+      return nil if name.empty? || split_generic_base_and_args(name)
+      return nil if name.includes?('|') || name.ends_with?("?") || name.ends_with?("*") ||
+                    name.ends_with?(".class") || name.ends_with?(".metaclass")
+
+      # Crystal resolves alias values after publishing type declarations.
+      # Ordered annotation and superclass lookups still pass a source position.
+      binding = source_annotation_path(
+        name,
+        owner_name || "",
+        nil,
+        Set(String).new,
+        return_final_binding: true,
+      )
+      binding if binding && @source_annotation_aliases.has_key?(binding)
+    end
+
+    private def with_instance_layout_alias_declaration(&)
+      previous = @instance_layout_alias_declaration
+      @instance_layout_alias_declaration = true
+      begin
+        yield
+      ensure
+        @instance_layout_alias_declaration = previous
+      end
     end
 
     private def instance_layout_tuple_splat_arguments(
@@ -162637,13 +162722,22 @@ module Adamas::HIR
         # layout operand. Keep ordinary Proc annotations outside this check.
         validate_source_layout_generic_arity!(generic.base, arguments, owner_name, node, depth + 1) unless use.identity?
         arguments.each do |argument|
-          if generic.base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
+          if @instance_layout_alias_declaration && argument.strip.starts_with?("*")
+            splat_operand = argument.strip.byte_slice(1, argument.strip.bytesize - 1).strip
+            validate_source_type_annotation!(splat_operand, owner_name, node, depth + 1, use: argument_use)
+          elsif generic.base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
             validate_source_type_annotation!(entry[1], owner_name, node, depth + 1, use: argument_use)
           elsif !value_literal_name?(argument) && numeric_constant_type_arg(argument).nil?
             validate_source_type_annotation!(argument, owner_name, node, depth + 1, use: argument_use)
           end
         end
         return
+      end
+
+      if @instance_layout_alias_declaration && owner_name && simple_identifier_token?(name)
+        if method_index_declared_template_params(strip_generics_simple(owner_name)).try(&.includes?(name))
+          raise LoweringError.new("undefined constant #{name}", node)
+        end
       end
 
       if owner_name && !name.includes?("::")
@@ -162730,9 +162824,10 @@ module Adamas::HIR
       node : Adamas::Compiler::Frontend::Node,
       depth : Int32,
     ) : Nil
-      # A syntactic splat's expanded arity is not its argument-list length.
-      # Leave those shapes to their existing path rather than guessing.
-      return if arguments.any? { |argument| argument.strip.starts_with?("*") }
+      # Alias declarations use Crystal's type lookup, which checks the written
+      # argument count before expanding splats. Ordinary layout expressions
+      # arrive here after their splats have been expanded.
+      return if !@instance_layout_alias_declaration && arguments.any? { |argument| argument.strip.starts_with?("*") }
 
       info = source_layout_generic_arity_info(base, owner_name, node, depth)
       case info.kind
@@ -162820,7 +162915,7 @@ module Adamas::HIR
 
       rooted = name.starts_with?("::")
       identity = rooted ? strip_absolute_name_prefix(name) : name
-      before = source_declaration_order_for(node, @arena)
+      before = source_declaration_order_for(node, @arena) unless @instance_layout_alias_declaration
 
       alias_key = identity
       unless rooted
@@ -162862,7 +162957,7 @@ module Adamas::HIR
     private def source_layout_lexical_alias_binding(
       name : String,
       owner_name : String,
-      before : Array(Int32),
+      before : Array(Int32)?,
     ) : String?
       scope = strip_generics_simple(owner_name)
       lookup_self = true

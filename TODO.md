@@ -29235,9 +29235,18 @@ changes. No stdlib edits.
   `5b900047177b8e62fca0ad45cdfb5efd265a42dfd571ebed6b1506842bfc60fb`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (198.55s) and bundled 1.18.2 (202.39s). Neither run produces S2.
-- [ ] Carry one checked target from alias declaration admission into
-  instance layout. Crystal checks fixed application arity in an alias
-  declaration before expanding its splats.
+- [x] Resolve alias targets containing type splats in the declaring scope
+  after type declarations are registered. Check fixed application arity in
+  the written alias before expanding its splats and pass the resolved target
+  to the layout query. Preserve source-position checks for superclasses and
+  annotations.
+- Crystal 1.22.3 and fresh S1 agree in lazy and eager HIR on the expanded
+  sizes, alias chains (including forward declarations), and 62 rejected
+  operands. Superclass source-order and packed splat controls pass.
+- Fresh S1 → S2 at source seal
+  `4c28b6e42272ba307623ceca825ddbfe19fb7358b959494c8dbaff57c55ce215`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (203.74s) and bundled 1.18.2 (209.18s). Neither run produces S2.
 - [ ] Check metaclass arguments and constructor visibility in unevaluated
   type expressions. Native storage for addressable Proc slots remains
   a separate layout dependency.
