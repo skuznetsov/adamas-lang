@@ -1,3 +1,18 @@
+### LavinMQ union overload admission
+
+- [x] Match a resolved argument union using its registered source member
+  identities. Rebinding member display names in the current scope could
+  shadow a nominal type or repeatedly expand the AMQ wire-field alias.
+  Both new shadowing regressions fail on the parent and pass after the fix.
+  All five focused HIR examples pass. The unchanged LavinMQ input tree
+  reaches `Log::Metadata.build` in 65s, beyond the parent's 360s timeout.
+- [ ] Recursive alias identity requires its own check. The minimized AMQ
+  union fixture still reports an invalid deeply expanded argument type.
+  Real S1-to-S2 builds at source seal
+  `373f849fd78348c5099a9e3d27b84925ea30ac2a5752162efc20b47ed6b3acc6`
+  stop at the existing `CLI#run_check` pending result with installed
+  Crystal 1.22.3 (204s) and bundled Crystal 1.18.2 (208s).
+
 ### Pointer assignment source result
 
 - [x] Keep the value passed to a typed Pointer setter separate from the

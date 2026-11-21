@@ -23003,6 +23003,16 @@ module Adamas::HIR
 
       call_desc = @module.get_type_descriptor(call_type)
       if call_desc && call_desc.kind == TypeKind::Union
+        # The call value is already typed. Its source variants were bound by
+        # the producer, so reading their display names in the callee's scope
+        # can rebind a nominal arm or expand a recursive generic alias again.
+        if variants = union_registration_from_sidecar(call_type).try(&.source_variant_types)
+          return variants.all? do |variant_type|
+            variant_type != TypeRef::VOID && variant_type != call_type &&
+              get_union_member_variant_id(param_type, variant_type) >= 0
+          end
+        end
+
         split_union_type_name(call_desc.name).all? do |variant_name|
           variant_type = type_ref_for_name(variant_name)
           variant_type != TypeRef::VOID && get_union_member_variant_id(param_type, variant_type) >= 0
