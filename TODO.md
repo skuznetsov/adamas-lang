@@ -29297,6 +29297,14 @@ changes. No stdlib edits.
   `5e22bd81cb9922cfbe787320dbfb9eac8d60d7296b808bf7522f484bef378842`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (199.42s) and bundled 1.18.2 (209.38s). Neither run produces S2.
-- [ ] Use the same selected template identity for arity checking and
-  layout resolution. An alias of the predefined Array template passes
-  arity checking but still fails resolution as a layout operand.
+- [x] Use the same selected template identity for arity checking and layout
+  resolution. An applied bare-template alias now retains the declaration
+  chosen in its lexical scope. A rooted alias remains rooted under a
+  declaration with the same short name.
+- Crystal 1.22.3 and fresh S1 in lazy and eager HIR agree on the exact
+  sizes through direct, chained, nested, lexical, and rooted template aliases
+  and on 52 invalid operands. The parent rejects the applied Array alias.
+- Fresh S1 → S2 at source seal
+  `26992f9165c84f3c78841a6447076d3fca5c57e1035a5cae6e194fd010326c98`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (198.49s) and bundled 1.18.2 (203.14s). Neither run produces S2.

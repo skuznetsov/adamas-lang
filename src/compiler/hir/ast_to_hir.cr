@@ -100555,7 +100555,11 @@ module Adamas::HIR
       end
 
       variants = split_union_type_name(name).map do |variant|
-        type = type_ref_for_name(variant)
+        # Source validation above owns admission and arity. Resolve generic
+        # alias heads only after that check, so `Alias(T)` reaches the selected
+        # template without changing other type-annotation contexts.
+        resolved_variant = resolve_instance_layout_generic_aliases(variant, owner, node)
+        type = type_ref_for_name(resolved_variant)
         # Source Void contributes Nil to a union. The compiler's internal
         # Void sentinel is otherwise dropped by type combination.
         type = TypeRef::NIL if type == TypeRef::VOID
@@ -100589,6 +100593,31 @@ module Adamas::HIR
         return 4_i64 if (base == "Array" || base == "Hash") && !@generic_templates.has_key?(base)
         raise LoweringError.new("instance_sizeof can only be used with a class, but #{name} has no class instance layout", node)
       end
+    end
+
+    private def resolve_instance_layout_generic_aliases(
+      name : String, owner : String?, node : Adamas::Compiler::Frontend::Node,
+    ) : String
+      generic = split_generic_base_and_args(name) || return name
+      binding = source_layout_generic_arity_info(generic.base, owner, node, 0)
+      base_name = generic.base
+      unrooted_base = base_name.starts_with?("::") ? strip_absolute_name_prefix(base_name) : base_name
+      if !binding.kind.unknown? && !binding.kind.already_applied? &&
+         binding.name != unrooted_base
+        base_name = "::#{binding.name}"
+      end
+      arguments = split_generic_type_args(generic.args).map do |argument|
+        # Syntactic type splats have a separate arity and materialization
+        # contract. Leave them untouched here.
+        if argument.strip.starts_with?("*")
+          argument
+        elsif generic.base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
+          "#{entry[0]}: #{resolve_instance_layout_generic_aliases(entry[1], owner, node)}"
+        else
+          resolve_instance_layout_generic_aliases(argument, owner, node)
+        end
+      end
+      "#{base_name}(#{arguments.join(", ")})"
     end
 
     private def reference_instance_layout_size(name : String, info : ClassInfo?) : Int64
@@ -162533,18 +162562,19 @@ module Adamas::HIR
 
       rooted = name.starts_with?("::")
       identity = rooted ? strip_absolute_name_prefix(name) : name
+      before = source_declaration_order_for(node, @arena)
 
-      # Match the source validator: nested declarations shadow aliases and
-      # predefined names for unrooted short paths.
-      if !rooted && owner_name && !identity.includes?("::")
-        if nested = nested_type_full_name_in_namespace_chain(owner_name, identity)
-          return source_layout_generic_arity_info_for_identity(nested)
+      alias_key = identity
+      unless rooted
+        if owner_name && !identity.includes?("::")
+          # A qualified entry in the nested-type index may itself be an
+          # alias. Resolve its target in its declaration scope.
+          alias_key = nested_type_full_name_in_namespace_chain(owner_name, identity) ||
+                      source_layout_lexical_alias_binding(identity, owner_name, before) || identity
         end
-      end
-
-      alias_key = rooted ? identity : name
-      unless rooted || @type_aliases.has_key?(alias_key)
-        alias_key = contextual_type_alias_binding(alias_key) || alias_key
+        unless @type_aliases.has_key?(alias_key) || @source_annotation_aliases.has_key?(alias_key)
+          alias_key = contextual_type_alias_binding(alias_key) || alias_key
+        end
       end
       if source_alias = @source_annotation_aliases[alias_key]?
         target, alias_owner, _ = source_alias
@@ -162564,12 +162594,31 @@ module Adamas::HIR
       # Resolve a source-qualified identity when the short lexical lookup did
       # not identify one directly. The generic base has already passed the
       # source validator, so fallback/compiler-only names remain non-authority.
-      before = source_declaration_order_for(node, @arena)
       if resolved = source_annotation_path(name, owner_name || "", before, Set(String).new)
         return source_layout_generic_arity_info_for_identity(resolved)
       end
 
-      source_layout_generic_arity_info_for_identity(identity)
+      source_layout_generic_arity_info_for_identity(alias_key)
+    end
+
+    private def source_layout_lexical_alias_binding(
+      name : String,
+      owner_name : String,
+      before : Array(Int32),
+    ) : String?
+      scope = strip_generics_simple(owner_name)
+      lookup_self = true
+      while !scope.empty?
+        if binding = source_annotation_member(scope, name, before, Set(String).new, lookup_self)
+          if @source_annotation_aliases.has_key?(binding) || @type_aliases.has_key?(binding)
+            return binding
+          end
+        end
+        lookup_self = false
+        parent = scope.rindex("::") || break
+        scope = scope.byte_slice(0, parent)
+      end
+      nil
     end
 
     private def source_layout_generic_arity_info_for_identity(source_name : String) : SourceLayoutGenericArityInfo

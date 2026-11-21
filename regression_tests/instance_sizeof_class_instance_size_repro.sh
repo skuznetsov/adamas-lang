@@ -234,6 +234,9 @@ end
 alias ColdBox = Box(Int64)
 alias BoxTemplate = Box
 alias BoxTemplateChain = BoxTemplate
+alias LayoutArrayTemplate = Array
+alias LayoutArrayTemplateChain = LayoutArrayTemplate
+alias AppliedLayoutArray = Array(Int32)
 alias WideAlias = Wide
 alias WideClass = Wide.class
 alias Word = Int32
@@ -261,12 +264,24 @@ module LayoutGenericScope
     @wide : Int64 = 0_i64
   end
 
+  # This shadows the top-level alias with the same name. The unrooted use
+  # selects this two-argument template; the rooted use selects ::Array.
+  alias LayoutArrayTemplate = Array
+
   def self.root_array_bytes
     instance_sizeof(::Array(Int32))
   end
 
   def self.local_array_bytes
     instance_sizeof(Array(Int32, UInt8))
+  end
+
+  def self.local_array_template_bytes
+    instance_sizeof(LayoutArrayTemplate(Int32, UInt8))
+  end
+
+  def self.root_array_template_bytes
+    instance_sizeof(::LayoutArrayTemplate(Int32))
   end
 
   def self.invalid_root_array_bytes
@@ -327,6 +342,10 @@ LibC.exit(70) unless LayoutGenericScope.local_array_bytes == 16
 LibC.exit(71) unless instance_sizeof(Hash(Int32, UInt8)) == 4
 LibC.exit(72) unless LayoutFormalOwner(::Hash(Int32, UInt8)).bytes == 4
 LibC.exit(73) unless instance_sizeof(BoxTemplateChain(UInt8)) == 8
+LibC.exit(74) unless instance_sizeof(LayoutArrayTemplateChain(UInt8)) == instance_sizeof(Array(UInt8))
+LibC.exit(75) unless instance_sizeof(Box(LayoutArrayTemplateChain(UInt8))) == instance_sizeof(Box(Array(UInt8)))
+LibC.exit(76) unless LayoutGenericScope.local_array_template_bytes == LayoutGenericScope.local_array_bytes
+LibC.exit(77) unless LayoutGenericScope.root_array_template_bytes == LayoutGenericScope.root_array_bytes
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24
@@ -501,6 +520,7 @@ reject rooted_array_arity 'LibC.exit(LayoutGenericScope.invalid_root_array_bytes
 reject alias_template_arity 'LibC.exit(instance_sizeof(BoxTemplateChain(Int32, UInt8)))' "$wrong_arity"
 reject nongeneric_application 'LibC.exit(instance_sizeof(String(Int32)))' "$wrong_arity|not a generic type"
 reject applied_alias_arguments 'LibC.exit(instance_sizeof(ColdBox(UInt8)))' 'already applied type alias|not a generic type'
+reject applied_array_alias_arguments 'LibC.exit(instance_sizeof(AppliedLayoutArray(UInt8)))' 'already applied type alias|not a generic type'
 reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
 reject value_operand 'LibC.exit(instance_sizeof(local))' "$syntax"
 reject empty_operand 'LibC.exit(instance_sizeof())' "$syntax"
