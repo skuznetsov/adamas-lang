@@ -1,5 +1,20 @@
 ### Recursive source result replay
 
+- [x] Prove a normal exit through an LLVM-only atomic operation using the
+  same selected source receipt and typed operand contract as MIR emission.
+  The recursive fence regression fails on the parent and matches Crystal
+  1.22.3 in eager and lazy HIR. It also checks an ordinary same-name call
+  and rejects an invalid reachable tail. The atomic authority matrix and
+  all six focused HIR examples pass.
+- [ ] Fresh S1-to-S2 at source seal
+  `f23b7b66b34147329e56d1fe9f1ca03ada15354a01423a817a7f6e731f4c262b`
+  reaches the existing pending `CLI#run_check` result with installed 1.22.3
+  (199s) and bundled 1.18.2 (206s). Neither produces S2. The installed
+  diagnostic traversal advances through atomic body dependencies. One
+  remaining normal-exit barrier is an actual HIR `Yield` from the
+  block-taking `Array(String)#fetch` path. The selected block's return and
+  the collector's recursive result still require their own evidence.
+
 - [x] Preserve dispatched provisional body work when a dependency still
   cannot settle. The pending owns the exact replay across unwind, and the
   attempt record prevents immediate replay at the same depth without

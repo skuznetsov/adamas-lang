@@ -936,6 +936,23 @@ module Adamas::HIR
       authority
     end
 
+    # A current source receipt plus typed operands identifies a native
+    # operation with no source body to call. HIR validation, control-flow
+    # proofs, and MIR emission must agree on this boundary.
+    def backend_atomic_primitive_operation(&type_of : ValueId -> TypeRef?) : String?
+      authority = atomic_primitive_authority_for_current_shape || return nil
+      @args.each do |arg|
+        type = yield arg
+        return nil unless type && type != TypeRef::VOID
+      end
+      case operation = authority.operation
+      when "atomicrmw", "cmpxchg", "load"
+        operation unless @type == TypeRef::VOID
+      when "store", "fence"
+        operation if @type == TypeRef::VOID || @type == TypeRef::NIL
+      end
+    end
+
     # HIR repair passes rebuild Call objects while retaining the instruction ID.
     # Carry authority only when both identity and exact emitted target survive.
     def preserve_atomic_primitive_authority_from(previous : Call) : Nil

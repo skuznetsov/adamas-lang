@@ -7078,32 +7078,6 @@ module Adamas
         )
       end
 
-      private def atomic_primitive_operation_for_call(call : HIR::Call) : String?
-        authority = call.atomic_primitive_authority_for_current_shape || return nil
-        return nil unless authority.emitted_target == call.method_name
-        return nil if call.has_receiver? || call.has_block? || call.virtual
-
-        expected_args = case authority.operation
-                        when "atomicrmw", "cmpxchg" then 5
-                        when "load" then 3
-                        when "store" then 4
-                        when "fence" then 2
-                        else                          return nil
-                        end
-        return nil unless call.args.size == expected_args
-        call.args.each do |arg_id|
-          arg_type = @hir_value_types[arg_id]? || return nil
-          return nil if arg_type == HIR::TypeRef::VOID
-        end
-        case authority.operation
-        when "atomicrmw", "cmpxchg", "load"
-          return nil if call.type == HIR::TypeRef::VOID
-        when "store", "fence"
-          return nil unless call.type == HIR::TypeRef::VOID || call.type == HIR::TypeRef::NIL
-        end
-        authority.operation
-      end
-
       private def lower_call(call : HIR::Call) : ValueId
         builder = @builder.not_nil!
         debug_virtual = ENV.has_key?("DEBUG_VIRTUAL_CALLS")
@@ -7177,7 +7151,7 @@ module Adamas
         # A selected source @[Primitive] Def/Arena receipt is carried on this
         # exact HIR Call. Family spelling alone never skips a real source body.
         # See the atomic lowering block below for operation-specific MIR forms.
-        atomic_ops_operation = atomic_primitive_operation_for_call(call)
+        atomic_ops_operation = call.backend_atomic_primitive_operation { |arg| @hir_value_types[arg]? }
         atomic_ops_skip_exact_lookup = !atomic_ops_operation.nil?
 
         # Receiverless calls to an already-materialized function are static ABI

@@ -83237,13 +83237,17 @@ module Adamas::HIR
       end
     end
 
-    private def hir_value_type_in_function(function : Adamas::HIR::Function, value_id : ValueId) : TypeRef?
+    private def hir_value_type_in_function(
+      function : Adamas::HIR::Function, value_id : ValueId, *, reconstruct_array_literal : Bool = true,
+    ) : TypeRef?
       if parameter = function.params.find { |candidate| candidate.id == value_id }
         return parameter.type
       end
       function.blocks.each do |block|
         block.instructions.each do |instruction|
-          return late_hir_instruction_value_type(instruction) if instruction.id == value_id
+          if instruction.id == value_id
+            return reconstruct_array_literal ? late_hir_instruction_value_type(instruction) : instruction.type
+          end
         end
       end
       nil
@@ -92545,55 +92549,13 @@ module Adamas::HIR
       false
     end
 
-    private def hir_value_type_for_qualified_call_argument?(call : Call, index : Int32, value_types : Hash(ValueId, TypeRef)) : Bool
-      return false if index < 0 || index >= call.args.size
-      type = value_types[call.args[index]]? || return false
-      type != TypeRef::VOID
-    end
-
-    private def backend_owned_atomic_ops_call?(name : String, call : Call, value_types : Hash(ValueId, TypeRef)) : Bool
-      authority = call.atomic_primitive_authority_for_current_shape || return false
-      return false unless name == call.method_name && authority.emitted_target == call.method_name
-      return false if call.has_receiver? || call.has_block? || call.virtual
-      method = authority.operation
-      # Keep this shape aligned with Crystal's Atomic::Ops primitive
-      # declarations and the operands consumed by HIR-to-MIR lowering.
-      required_args = case method
-                      when "atomicrmw" then 5
-                      when "cmpxchg"  then 5
-                      when "load"     then 3
-                      when "store"    then 4
-                      when "fence"    then 2
-                      else                 return false
-                      end
-      return false unless call.args.size == required_args
-      arg_index = 0
-      while arg_index < required_args
-        return false unless hir_value_type_for_qualified_call_argument?(call, arg_index, value_types)
-        arg_index += 1
-      end
-
-      case method
-      when "atomicrmw"
-        call.type != TypeRef::VOID
-      when "cmpxchg"
-        call.type != TypeRef::VOID
-      when "load"
-        call.type != TypeRef::VOID
-      when "store"
-        call.type == TypeRef::VOID || call.type == TypeRef::NIL
-      when "fence"
-        call.type == TypeRef::VOID || call.type == TypeRef::NIL
-      else
-        false
-      end
-    end
-
     # Intrinsic escapes mirror the actual HIR-to-MIR handlers. Each exception
     # requires the recognized operation and the receiver/argument shape that
     # reaches that handler; spelling a method name alone grants no authority.
     private def backend_owned_qualified_intrinsic_call?(call : Call, name : String, parts : MethodNamePartsCompact, value_types : Hash(ValueId, TypeRef)) : Bool
-      return true if backend_owned_atomic_ops_call?(name, call, value_types)
+      if name == call.method_name && call.backend_atomic_primitive_operation { |arg| value_types[arg]? }
+        return true
+      end
       return false unless separator = parts.separator
       method_name = parts.method || return false
 
@@ -120728,6 +120690,14 @@ module Adamas::HIR
           when ExternCall
             break if instruction.noreturn
           when Call
+            # An authorized atomic call lowers to an instruction. It has no
+            # source body to wait for and cannot terminate normal control flow.
+            # Use the instruction types that MIR sees before coercion.
+            if !noreturn_type?(instruction.type) &&
+               instruction.backend_atomic_primitive_operation { |arg| hir_value_type_in_function(function, arg, reconstruct_array_literal: false) }
+              index += 1
+              next
+            end
             unless callee_entry = normal_exit_call_entry(function, instruction)
               if missing && function_state(instruction.method_name).pending?
                 calls = function.same?(root) ? root_calls : @pending_normal_exit_calls[function]?

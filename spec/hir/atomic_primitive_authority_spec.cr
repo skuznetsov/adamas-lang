@@ -66,6 +66,16 @@ private def lower_atomic_authority_source(source : String) : Adamas::HIR::AstToH
 end
 
 describe "exact Atomic source primitive call authority" do
+  it "shares the native operation test and requires typed operands" do
+    call = authorized_atomic_load_call
+    call.backend_atomic_primitive_operation { Adamas::HIR::TypeRef::INT32 }.should eq("load")
+    call.backend_atomic_primitive_operation { |arg| arg == 6_u32 ? nil : Adamas::HIR::TypeRef::INT32 }.should be_nil
+    call.backend_atomic_primitive_operation { |arg| arg == 6_u32 ? Adamas::HIR::TypeRef::VOID : Adamas::HIR::TypeRef::INT32 }.should be_nil
+
+    ordinary = Adamas::HIR::Call.without_receiver(call.id, call.type, call.method_name, call.args.dup)
+    ordinary.backend_atomic_primitive_operation { Adamas::HIR::TypeRef::INT32 }.should be_nil
+  end
+
   it "rejects a direct mutation of the exposed argument array" do
     call = authorized_atomic_load_call
     call.atomic_primitive_authority_for_current_shape.not_nil!.operation.should eq("load")
