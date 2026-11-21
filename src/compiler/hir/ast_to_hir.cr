@@ -58436,7 +58436,11 @@ module Adamas::HIR
         # uppercase or qualified nominal. Token spelling alone is not proof.
         return true if @generic_templates.has_key?(arg)
         return false if type_name_exists?(arg)
-        true
+        # The Crystal program owns these identities before the prelude
+        # reopens them. Resolve lexical names and aliases first, then admit
+        # predefined concrete arguments even without a source declaration.
+        predefined = Adamas::Compiler::PredefinedSourceTypes.metadata(arg)
+        !(predefined && !predefined.is_module && predefined.can_be_stored)
       ensure
         @unresolved_generic_arg_depth -= 1
         @unresolved_generic_arg_stack.delete(stack_key)

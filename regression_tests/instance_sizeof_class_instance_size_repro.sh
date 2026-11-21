@@ -205,6 +205,23 @@ class Box(T)
   end
 end
 
+alias LayoutText = ::String
+
+module LayoutPredefinedScope
+  class String(T)
+    def initialize(@value : T)
+    end
+  end
+
+  def self.local_size
+    instance_sizeof(String(UInt8))
+  end
+
+  def self.root_size
+    instance_sizeof(Box(::String))
+  end
+end
+
 class Tag(T)
 end
 
@@ -449,6 +466,11 @@ LibC.exit(99) unless instance_sizeof(Box(UInt8 # Keep the type before this comme
 LibC.exit(100) unless instance_sizeof(Box( # Ignore these delimiters: }, .class é.
   typeof('#') # Keep the character literal.
 )) == instance_sizeof(Box(Char))
+LibC.exit(101) unless instance_sizeof(Box(typeof("#"))) == 16
+LibC.exit(102) unless instance_sizeof(Box(LayoutText)) == 16
+LibC.exit(103) unless instance_sizeof(Box(Regex)) == 16
+LibC.exit(104) unless LayoutPredefinedScope.local_size == 8
+LibC.exit(105) unless LayoutPredefinedScope.root_size == 16
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24

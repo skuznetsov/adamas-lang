@@ -29372,10 +29372,20 @@ changes. No stdlib edits.
   `7f6f15cb9a4593a0e027fc89992d378824304c625be071d311649a8d224e6832`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (206.90s) and bundled 1.18.2 (213.72s). Neither run produces S2.
+- [x] Recognize storable predefined type arguments after lexical and alias
+  resolution, including before the prelude reopens the predefined types.
+  Crystal 1.22.3 and fresh S1 agree in lazy and eager HIR on cold generic
+  layouts with `String`, `::String`, `Regex`, and `typeof("#")`, a nested
+  same-name class, and all 65 rejected operands.
+- Fresh S1 → S2 at source seal
+  `fff6d1a555563a780c8b388b306d09a0d782c761ca986295e89be3f856b66dd0`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (220.33s) and bundled 1.18.2 (240.70s). Neither run produces S2.
 - [ ] Check metaclass arguments and constructor visibility in unevaluated
-  type expressions. Native storage for addressable Proc slots remains
-  a separate layout dependency. With an empty prelude, a cold layout of
-  `Box(typeof("#"))` also fails to materialize its reference argument.
+  type expressions. Addressable Proc slots and small user struct fields
+  still need native storage. A one-byte `Scope::String` struct binds to the
+  correct nominal in `Box(::Scope::String)`, but the parent and candidate
+  both return 16 bytes where Crystal returns 8.
 
 ### Whitespace and argument boundaries in super calls (2026-11-20)
 
