@@ -29108,3 +29108,17 @@ changes. No stdlib edits.
 - [ ] Qualify ordinary boxed struct ivars, alignments above the allocator's
   pointer-word guarantee, and typed pointers into inline fields. These
   need a storage and access contract across HIR, MIR and LLVM.
+
+### Store forwarding across different field representations (2026-11-20)
+
+- [x] Restrict same-address MIR store-to-load forwarding to the exact
+  loaded value type. A store through a different field representation
+  invalidates the previous fact and supplies no value to forward.
+- The previous pass reuses a 16-bit store as a 32-bit load from an
+  overlapping C union member. It also forwards a value whose type differs
+  from the explicit field storage type. Both MIR regressions fail on the
+  parent and pass with the fix. The focused MIR suite passes 61 examples.
+- Fresh S1 → S2 at source seal
+  `2b43e547c4bb2fc294ffbbd04d8b059cc71a7d6b4503cecea86300187e12f9c8`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (202.09s) and bundled 1.18.2 (206.02s). Neither run produces S2.

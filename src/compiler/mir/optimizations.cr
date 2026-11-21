@@ -1067,11 +1067,17 @@ module Adamas::MIR
             else
               last_store.clear
             end
-            last_store[ptr_id] = value_id
+            # A field store may encode a different representation than its
+            # input value. Such a store invalidates earlier facts without
+            # providing an SSA value to forward.
+            field_type = inst.field_type
+            last_store[ptr_id] = value_id if !field_type || field_type == value_types[value_id]?
           when Load
             ptr_id = canonical(inst.ptr, replacements)
             if stored = last_store[ptr_id]?
-              replacements[inst.id] = stored if stored != inst.id
+              # Overlapping fields can share a pointer but access different
+              # widths or types. Forward only the exact loaded type.
+              replacements[inst.id] = stored if stored != inst.id && value_types[stored]? == inst.type
             end
           when Call, IndirectCall, ExternCall, AtomicStore, AtomicRMW, AtomicCAS
             last_store.clear

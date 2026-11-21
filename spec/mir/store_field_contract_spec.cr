@@ -47,5 +47,39 @@ module Adamas::MIR
       rewritten.ptr.should eq(pointer)
       rewritten.field_type.should eq(TypeRef::INT64)
     end
+
+    it "keeps a load wider than the previous store at the same address" do
+      mod = Module.new("store_width_contract")
+      function = mod.create_function("overlapping_fields", TypeRef::UINT32)
+      pointer = function.add_param("field_address", TypeRef::POINTER)
+      builder = Builder.new(function)
+      half_word = builder.const_int(0xabcd_i64, TypeRef::UINT16)
+      builder.store(pointer, half_word)
+      word = builder.load(pointer, TypeRef::UINT32)
+      builder.ret(word)
+
+      CopyPropagationPass.new(function).run
+
+      entry = function.get_block(function.entry_block)
+      entry.terminator.as(Return).value.should eq(word)
+    end
+
+    it "does not forward a store whose field representation differs from the value" do
+      mod = Module.new("store_representation_contract")
+      function = mod.create_function("represented_field", TypeRef::POINTER)
+      pointer = function.add_param("field_address", TypeRef::POINTER)
+      value = function.add_param("value", TypeRef::POINTER)
+      builder = Builder.new(function)
+      store = Store.new(builder.next_id, pointer, value)
+      store.field_type = TypeRef.new(400_u32)
+      builder.emit(store)
+      load = builder.load(pointer, TypeRef::POINTER)
+      builder.ret(load)
+
+      CopyPropagationPass.new(function).run
+
+      entry = function.get_block(function.entry_block)
+      entry.terminator.as(Return).value.should eq(load)
+    end
   end
 end
