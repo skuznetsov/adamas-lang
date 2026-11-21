@@ -37353,10 +37353,18 @@ module Adamas::HIR
       return nil unless @enum_info.try(&.has_key?(enum_name))
       return nil unless enum_attached_method_name(source_full_name, enum_name)
       return nil unless @function_defs[source_full_name]?.try(&.same?(node))
-      return nil unless node.return_type.try { |return_slice| safe_slice_to_string(return_slice).try(&.strip) } == "self"
-
-      enum_base = enum_base_type(enum_name)
-      enum_base unless enum_base == TypeRef::VOID
+      return_text = node.return_type.try { |return_slice| safe_slice_to_string(return_slice).try(&.strip) }
+      return nil unless return_text
+      if return_text == "self"
+        enum_base = enum_base_type(enum_name)
+        return enum_base == TypeRef::VOID ? nil : enum_base
+      end
+      # A composite result (`Array(self)`, `self?`) was resolved for the
+      # shared `Enum` owner; `Col.values` must return `Array(Col)`, whose
+      # elements keep the enum's own dispatch.
+      return nil unless contains_type_param_token?(return_text, "self")
+      resolved = method_result_annotation_type_ref(return_text, "Enum", enum_name, node)
+      resolved == TypeRef::VOID ? nil : resolved
     end
 
     # Name under which an `Enum#m` / `Enum.m` def is attached to enum_name, or
