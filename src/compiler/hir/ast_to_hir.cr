@@ -7951,16 +7951,21 @@ module Adamas::HIR
       return keys unless method_name
       # One overload set per ancestor that declares the method.
       parent_def_sets = nil.as(Array(Array(Adamas::Compiler::Frontend::DefNode))?)
+      parent_name_sets = [] of Array(String)
       chain.each do |parent|
         bucket = @method_index[method_index_owner_key(parent)]?.try(&.[method_name]?)
         next unless bucket
         defs = [] of Adamas::Compiler::Frontend::DefNode
+        names = [] of String
         method_index_candidates_for_separator(bucket, '#').each do |name|
           if def_node = @function_defs[name]?
             defs << def_node
+            names << name
           end
         end
-        (parent_def_sets ||= [] of Array(Adamas::Compiler::Frontend::DefNode)) << defs unless defs.empty?
+        next if defs.empty?
+        (parent_def_sets ||= [] of Array(Adamas::Compiler::Frontend::DefNode)) << defs
+        parent_name_sets << names
       end
       return keys unless parent_def_sets
       # Enum instance methods are attached to every concrete enum on purpose
@@ -7973,8 +7978,20 @@ module Adamas::HIR
       # overloads of the same name (`Object#to_s`) that the copy never mirrors.
       if (enum_info = @enum_info) && enum_info.has_key?(owner)
         own_defs = keys.compact_map { |name| @function_defs[name]? }
-        uncovered = parent_def_sets.reject do |defs|
-          defs.all? { |pd| own_defs.any?(&.same?(pd)) }
+        # attach_enum_instance_methods skips an `Enum#m$sig` overload whose
+        # per-enum name the enum already declares, so that user override
+        # (`def to_s(io : IO)` in the enum body) covers the ancestor overload
+        # even though it shares no DefNode with it. Requiring a shared DefNode
+        # dropped the remaining copies (`Lvl#to_s`) and lowered the shared
+        # `Enum#to_s` body with an abstract self.
+        uncovered = [] of Array(Adamas::Compiler::Frontend::DefNode)
+        parent_def_sets.each_with_index do |defs, set_index|
+          names = parent_name_sets[set_index]
+          covered = defs.each_with_index.all? do |pd, def_index|
+            own_defs.any?(&.same?(pd)) ||
+              enum_attached_method_name(names[def_index], owner).try { |attached| keys.includes?(attached) } || false
+          end
+          uncovered << defs unless covered
         end
         return keys if uncovered.empty?
         return keys.reject do |name|
