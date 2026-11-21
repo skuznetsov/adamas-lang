@@ -8783,7 +8783,14 @@ module Adamas::HIR
 
     # Macro definitions retain declaration order. The selected AST node and
     # arena travel together so overload parameter metadata has the same owner.
-    @macro_defs : Hash(String, Array({Adamas::Compiler::Frontend::MacroDefNode, Adamas::Compiler::Frontend::ArenaLike}))
+    private alias SourceMacroEntry = {Adamas::Compiler::Frontend::MacroDefNode, Adamas::Compiler::Frontend::ArenaLike}
+    private record DeclarationMacroExpansion, expression : ExprId, arena : Adamas::Compiler::Frontend::ArenaLike
+
+    @macro_defs : Hash(String, Array(SourceMacroEntry))
+    @replaced_scoped_macros = {} of String => Array(SourceMacroEntry)
+    @private_source_macros = Set({Adamas::Compiler::Frontend::ArenaLike, UInt64}).new
+    @qualified_declaration_macro_expansions = {} of Tuple(Adamas::Compiler::Frontend::ArenaLike, UInt64, String) => DeclarationMacroExpansion
+    @declaration_macro_lookup_order : Array(Int32)?
     @source_macro_names = Set(String).new
 
     # Class-level accessors (full method name -> entry)
@@ -9820,7 +9827,11 @@ module Adamas::HIR
       @type_param_map = Hash(String, String).new(initial_capacity: 4096)
       @published_source_module_names = Set(String).new
       @provisional_source_aliases = Set(String).new
-      @macro_defs = {} of String => Array({Adamas::Compiler::Frontend::MacroDefNode, Adamas::Compiler::Frontend::ArenaLike})
+      @macro_defs = {} of String => Array(SourceMacroEntry)
+      @replaced_scoped_macros.clear
+      @private_source_macros.clear
+      @qualified_declaration_macro_expansions.clear
+      @declaration_macro_lookup_order = nil
       @class_accessor_entries = {} of String => ClassAccessorEntry
       @module_defs = {} of String => Array({Adamas::Compiler::Frontend::ModuleNode, Adamas::Compiler::Frontend::ArenaLike})
       @hierarchy = TypeHierarchy.new(@class_info, @module_defs)
@@ -16800,6 +16811,10 @@ module Adamas::HIR
       if index = candidates.index { |(existing, _)| macro_signature_overrides?(node, existing) }
         existing, existing_arena = candidates[index]
         return if existing.same?(node) && existing_arena.same?(@arena)
+        if scope_name
+          replaced = @replaced_scoped_macros[key] ||= [] of SourceMacroEntry
+          replaced << candidates[index] unless replaced.any? { |(entry, arena)| entry.same?(existing) && arena.same?(existing_arena) }
+        end
         candidates[index] = {node, @arena.as(Adamas::Compiler::Frontend::ArenaLike)}
       else
         candidates << {node, @arena.as(Adamas::Compiler::Frontend::ArenaLike)}
@@ -16980,6 +16995,9 @@ module Adamas::HIR
           STDERR.puts "[DEBUG_RECORD_LOOKUP] scope=#{scope} scoped=#{scoped} has_scoped=#{@macro_defs.has_key?(scoped)} has_global=#{@macro_defs.has_key?(method_name)}"
         end
         if candidates = @macro_defs[scoped]?
+          if before = @declaration_macro_lookup_order
+            candidates = declared_macro_candidates(scoped, candidates, before)
+          end
           if entry = select_macro_candidate(candidates, scoped, call_args, named_args, call_arena || @arena)
             return entry
           end
@@ -17005,6 +17023,31 @@ module Adamas::HIR
         STDERR.puts "[DEBUG_RECORD_LOOKUP] scope=#{scope_name || "(none)"} has_global=false"
       end
       nil
+    end
+
+    # Registration revisits declarations and replaces same-signature macros.
+    # Reconstruct the slots as they stood at this declaration call site.
+    private def declared_macro_candidates(key : String, candidates : Array(SourceMacroEntry), before : Array(Int32)) : Array(SourceMacroEntry)
+      if replaced = @replaced_scoped_macros[key]?
+        ordered = (replaced + candidates).compact_map do |entry|
+          if order = @source_declaration_node_order[{entry[1], entry[0].object_id.to_u64}]?
+            {entry, order} if source_declaration_order_after?(before, order)
+          end
+        end
+        visible = [] of SourceMacroEntry
+        ordered.sort_by!(&.[1]).each do |entry, _|
+          if index = visible.index { |(definition, _)| macro_signature_overrides?(entry[0], definition) }
+            visible[index] = entry
+          else
+            visible << entry
+          end
+        end
+        return visible
+      end
+      candidates.select do |definition, arena|
+        order = @source_declaration_node_order[{arena, definition.object_id.to_u64}]?
+        order && source_declaration_order_after?(before, order)
+      end
     end
 
     private def select_macro_candidate(
@@ -17180,6 +17223,7 @@ module Adamas::HIR
       call_args : Array(ExprId)? = nil,
       named_args : Array(Adamas::Compiler::Frontend::NamedArgument)? = nil,
       call_arena : Adamas::Compiler::Frontend::ArenaLike? = nil,
+      implicit_object : Bool = true,
     )
       # Search this owner and each inherited owner before global macros. A
       # global candidate is a final lookup target in Crystal's macro scope
@@ -17243,7 +17287,7 @@ module Adamas::HIR
       # Some source owners have no recorded parent edge to Object, so make
       # this implicit lookup explicit. Preserve Object's DefInMacroLookup
       # behavior: an ordinary Object method blocks the later global lookup.
-      unless scope_name == "Object" || visited.includes?("Object")
+      if implicit_object && scope_name != "Object" && !visited.includes?("Object")
         if entry = lookup_macro_entry(method_name, "Object", false, call_args, named_args, call_arena)
           return {entry, false}
         end
@@ -17291,9 +17335,107 @@ module Adamas::HIR
 
     private def scoped_macro_shadowed_by_class_method?(method_name : String, scope_name : String) : Bool
       base_name = "#{scope_name}.#{method_name}"
+      if before = @declaration_macro_lookup_order
+        definitions = @prescanned_class_method_defs[base_name]? || return false
+        return definitions.any? do |definition, arena|
+          order = @source_declaration_node_order[{arena, definition.object_id.to_u64}]?
+          order && source_declaration_order_after?(before, order)
+        end
+      end
       @function_defs.has_key?(base_name) ||
         class_method_overload_exists?(base_name) ||
         @class_accessor_entries.has_key?(base_name)
+    end
+
+    private def declaration_macro_member_name(callee : Adamas::Compiler::Frontend::Node) : {String, String}?
+      case callee
+      when Adamas::Compiler::Frontend::MemberAccessNode
+        path = case object = @arena[callee.object]
+               when Adamas::Compiler::Frontend::PathNode
+                 collect_path_string(object)
+               when Adamas::Compiler::Frontend::ConstantNode, Adamas::Compiler::Frontend::IdentifierNode
+                 safe_slice_to_string(object.name)
+               end
+        return nil unless path
+        name = member_access_name_text(callee)
+      when Adamas::Compiler::Frontend::IdentifierNode
+        spelling = safe_slice_to_string(callee.name) || return nil
+        dot = spelling.rindex('.') || return nil
+        path = spelling[0, dot]
+        name = spelling[dot + 1..]
+      else
+        return nil
+      end
+      return nil if path.empty? || name.empty?
+      return nil unless path.starts_with?("::") || ascii_upper_alpha?(path.byte_at(0))
+      {path, name}
+    end
+
+    private def with_declaration_macro_lookup_order(before : Array(Int32), &)
+      previous = @declaration_macro_lookup_order
+      @declaration_macro_lookup_order = before
+      yield
+    ensure
+      @declaration_macro_lookup_order = previous
+    end
+
+    # The call's lexical owner receives the generated declarations. The
+    # explicitly named receiver supplies macro lookup and reflection scope.
+    # Registration and eager lowering replay the same expansion and arena.
+    private def qualified_declaration_macro_expansion(
+      node : Adamas::Compiler::Frontend::Node,
+      owner : String,
+    ) : DeclarationMacroExpansion?
+      callee = node.is_a?(Adamas::Compiler::Frontend::CallNode) ? @arena[node.callee] : node
+      path_and_name = declaration_macro_member_name(callee) || return nil
+      path, name = path_and_name
+      key = {@arena, node.object_id.to_u64, owner}
+      if cached = @qualified_declaration_macro_expansions[key]?
+        return cached
+      end
+
+      before = source_declaration_order_for(node, @arena)
+      args = node.is_a?(Adamas::Compiler::Frontend::CallNode) ? node.args : [] of ExprId
+      named = node.is_a?(Adamas::Compiler::Frontend::CallNode) ? node.named_args : nil
+      block = node.is_a?(Adamas::Compiler::Frontend::CallNode) ? node.block : nil
+      receiver = qualified_declaration_macro_receiver(path, owner, before)
+      selected = if receiver
+                   with_declaration_macro_lookup_order(before) do
+                     lookup_macro_entry_with_inheritance_status(
+                       name, receiver, false, args, named, @arena,
+                       implicit_object: class_like_namespace?(receiver))
+                   end
+                 else
+                   {nil, false}
+                 end
+      entry, stopped = selected
+      unless entry && receiver
+        return nil if stopped
+        late_receiver = receiver || qualified_declaration_macro_receiver(path, owner, nil) || return nil
+        late_entry, _ = lookup_macro_entry_with_inheritance_status(
+          name, late_receiver, false, args, named, @arena,
+          implicit_object: class_like_namespace?(late_receiver))
+        if late_entry
+          raise LoweringError.new("macro '#{name}' must be defined before this point but is defined later", node)
+        end
+        return nil
+      end
+
+      definition, definition_arena = entry[0]
+      if @private_source_macros.includes?({definition_arena, definition.object_id.to_u64})
+        raise LoweringError.new("private macro '#{name}' called for #{path}", node)
+      end
+      args, block = extract_macro_block_from_args(args, block)
+      expanded = with_source_declaration_origin(node, @arena) do
+        expand_macro_expr_for_owner(definition, definition_arena, args, named, block, entry[1], receiver)
+      end
+      @qualified_declaration_macro_expansions[key] = DeclarationMacroExpansion.new(expanded, definition_arena)
+    end
+
+    private def qualified_declaration_macro_receiver(path : String, owner : String, before : Array(Int32)?) : String?
+      binding = with_namespace_override(owner) { resolve_expression_path_item(path, before) } || return nil
+      return nil if constant_name_exists?(binding)
+      resolve_type_alias_chain_no_context(binding, preserve_abstract_int: true)
     end
 
     private def macro_def_maybe_defines_type?(
@@ -17825,6 +17967,14 @@ module Adamas::HIR
       if !member.is_a?(Adamas::Compiler::Frontend::AnnotationNode) &&
          !member.is_a?(Adamas::Compiler::Frontend::DefNode)
         clear_pending_effect_annotations
+      end
+      if expansion = qualified_declaration_macro_expansion(member, class_name)
+        with_arena(expansion.arena) do
+          register_class_members_from_expansion(class_name, expansion.expression,
+            defined_class_method_full_names, visited_extends, ivars, offset_ref, pending,
+            specialize_declared_ivar_type_params, init_capture)
+        end
+        return
       end
       case member
       when Adamas::Compiler::Frontend::BeginNode
@@ -18655,7 +18805,10 @@ module Adamas::HIR
           raise LoweringError.new("can only use 'private' for constants", modifier_node)
         end
       when Adamas::Compiler::Frontend::MacroDefNode
-        return if visibility == Adamas::Compiler::Frontend::Visibility::Private
+        if visibility == Adamas::Compiler::Frontend::Visibility::Private
+          @private_source_macros << {arena, inner.object_id.to_u64}
+          return
+        end
         raise LoweringError.new("can only use 'private' for macros", modifier_node)
       when Adamas::Compiler::Frontend::CallNode
         # Original Crystal defers this case because the call may expand to a macro
@@ -37071,6 +37224,10 @@ module Adamas::HIR
         body.each do |expr_id|
           next if expr_id.null_ptr? || expr_id.invalid?
           member = unwrap_visibility_member(@arena[expr_id])
+          if expansion = qualified_declaration_macro_expansion(member, module_name)
+            with_arena(expansion.arena) { register_module_members_from_macro_expansion(module_name, expansion.expression) }
+            next
+          end
           case member
           when Adamas::Compiler::Frontend::CallNode
             callee = @arena[member.callee]
@@ -38417,6 +38574,12 @@ module Adamas::HIR
       return if expr_id.invalid?
       member = unwrap_visibility_member(@arena[expr_id])
       record_expanded_nested_type_visibility(module_name, expr_id, member)
+      if expansion = qualified_declaration_macro_expansion(member, module_name)
+        with_arena(expansion.arena) do
+          register_module_members_from_macro_expansion(module_name, expansion.expression, depth + 1)
+        end
+        return
+      end
       case member
       when Adamas::Compiler::Frontend::BlockNode
         register_module_macro_expansion_body(module_name, member.body, depth)
@@ -40986,6 +41149,12 @@ module Adamas::HIR
       return if expr_id.null_ptr? || expr_id.invalid?
 
       expr_node = unwrap_visibility_member(@arena[expr_id])
+      if expansion = qualified_declaration_macro_expansion(expr_node, class_name)
+        unless expansion.expression.invalid?
+          with_arena(expansion.arena) { record_class_record_time_member_from_expansion(class_name, expansion.expression) }
+        end
+        return
+      end
       case expr_node
       when Adamas::Compiler::Frontend::BlockNode
         expr_node.body.each do |child_id|
@@ -42088,6 +42257,10 @@ module Adamas::HIR
         body.each do |expr_id|
           next if expr_id.null_ptr? || expr_id.invalid?
           member = unwrap_visibility_member(@arena[expr_id])
+          if expansion = qualified_declaration_macro_expansion(member, full_name)
+            with_arena(expansion.arena) { register_module_members_from_macro_expansion(full_name, expansion.expression) }
+            next
+          end
           case member
           when Adamas::Compiler::Frontend::CallNode
             callee = @arena[member.callee]
@@ -42710,7 +42883,7 @@ module Adamas::HIR
               nested_name = (safe_slice_to_string(member.name) || "")
               full_nested_name = "#{module_name}::#{nested_name}"
               lower_module_with_name(member, full_nested_name)
-            when Adamas::Compiler::Frontend::CallNode
+            when Adamas::Compiler::Frontend::CallNode, Adamas::Compiler::Frontend::MemberAccessNode
               lower_macro_call_in_module_body(module_name, member)
             when Adamas::Compiler::Frontend::IdentifierNode
               lower_macro_identifier_in_module_body(module_name, member)
@@ -42847,7 +43020,7 @@ module Adamas::HIR
             end
           end
         end
-      when Adamas::Compiler::Frontend::CallNode
+      when Adamas::Compiler::Frontend::CallNode, Adamas::Compiler::Frontend::MemberAccessNode
         lower_macro_call_in_module_body(module_name, member)
       when Adamas::Compiler::Frontend::IdentifierNode
         lower_macro_identifier_in_module_body(module_name, member)
@@ -42856,8 +43029,17 @@ module Adamas::HIR
 
     private def lower_macro_call_in_module_body(
       module_name : String,
-      node : Adamas::Compiler::Frontend::CallNode,
+      node : Adamas::Compiler::Frontend::CallNode | Adamas::Compiler::Frontend::MemberAccessNode,
     )
+      if expansion = qualified_declaration_macro_expansion(node, module_name)
+        unless expansion.expression.invalid?
+          with_arena(expansion.arena) do
+            lower_module_body_expr(module_name, expansion.expression)
+          end
+        end
+        return
+      end
+      return unless node.is_a?(Adamas::Compiler::Frontend::CallNode)
       callee_node = @arena[node.callee]
       # (debug hook intentionally not used here)
       return unless callee_node.is_a?(Adamas::Compiler::Frontend::IdentifierNode)
@@ -45699,7 +45881,17 @@ module Adamas::HIR
               process_macro_for_in_class(member, class_name, ivars, pointerof(offset), init_capture)
             when Adamas::Compiler::Frontend::MacroLiteralNode
               process_macro_literal_in_class(member, class_name, ivars, pointerof(offset), init_capture)
-            when Adamas::Compiler::Frontend::CallNode
+            when Adamas::Compiler::Frontend::CallNode, Adamas::Compiler::Frontend::MemberAccessNode
+              if expansion = qualified_declaration_macro_expansion(member, class_name)
+                with_source_accessor_hook_order(class_name, source_declaration_order_for(member, @arena)) do
+                  with_arena(expansion.arena) do
+                    register_class_members_from_expansion(class_name, expansion.expression,
+                      defined_class_method_full_names, Set(String).new, ivars, pointerof(offset), init_capture: init_capture)
+                  end
+                end
+                next
+              end
+              next unless member.is_a?(Adamas::Compiler::Frontend::CallNode)
               callee = @arena[member.callee]
               if callee.is_a?(Adamas::Compiler::Frontend::IdentifierNode)
                 method_name = (safe_slice_to_string(callee.name) || "")
@@ -48086,8 +48278,8 @@ module Adamas::HIR
                 end
               end
               add_defined_instance_methods_from_expr(class_name, defined_full_names, expr_id)
-            when Adamas::Compiler::Frontend::CallNode
-              if env_get("DEBUG_RECORD_LOWER")
+            when Adamas::Compiler::Frontend::CallNode, Adamas::Compiler::Frontend::MemberAccessNode
+              if member.is_a?(Adamas::Compiler::Frontend::CallNode) && env_get("DEBUG_RECORD_LOWER")
                 callee = @arena[member.callee]
                 if callee.is_a?(Adamas::Compiler::Frontend::IdentifierNode) &&
                    (safe_slice_to_string(callee.name) || "") == "record"
@@ -48293,8 +48485,8 @@ module Adamas::HIR
             end
           end
         end
-      when Adamas::Compiler::Frontend::CallNode
-        if env_get("DEBUG_RECORD_LOWER")
+      when Adamas::Compiler::Frontend::CallNode, Adamas::Compiler::Frontend::MemberAccessNode
+        if member.is_a?(Adamas::Compiler::Frontend::CallNode) && env_get("DEBUG_RECORD_LOWER")
           callee = @arena[member.callee]
           if callee.is_a?(Adamas::Compiler::Frontend::IdentifierNode) &&
              (safe_slice_to_string(callee.name) || "") == "record"
@@ -48397,11 +48589,20 @@ module Adamas::HIR
     private def lower_macro_call_in_class_body(
       class_name : String,
       class_info : ClassInfo,
-      node : Adamas::Compiler::Frontend::CallNode,
+      node : Adamas::Compiler::Frontend::CallNode | Adamas::Compiler::Frontend::MemberAccessNode,
       defined_full_names : Set(String),
       visited_modules : Set(String),
       source_owner_methods : Bool = true,
     )
+      if expansion = qualified_declaration_macro_expansion(node, class_name)
+        unless expansion.expression.invalid?
+          with_arena(expansion.arena) do
+            lower_class_body_expr(class_name, class_info, expansion.expression, defined_full_names, visited_modules, source_owner_methods)
+          end
+        end
+        return
+      end
+      return unless node.is_a?(Adamas::Compiler::Frontend::CallNode)
       callee_node = @arena[node.callee]
       return unless callee_node.is_a?(Adamas::Compiler::Frontend::IdentifierNode)
 
@@ -74481,7 +74682,7 @@ module Adamas::HIR
     # Value expressions share one lexical lookup for types and constants.
     # Looking up those two registries separately lets an outer type replace
     # an inner instance constant, or an outer constant replace an inner type.
-    private def resolve_expression_path_item(name : String) : String?
+    private def resolve_expression_path_item(name : String, before : Array(Int32)? = nil) : String?
       absolute = name.starts_with?("::")
       parts = expression_path_components(absolute ? strip_absolute_name_prefix(name) : name)
       head = parts.shift?
@@ -74493,7 +74694,7 @@ module Adamas::HIR
           head = substituted_head
           # A bound formal already owns its type. Builtin generic instances
           # can be used as type values before an instance has been interned.
-          if expression_path_item_exists?(head) || generic_template_instance_name?(head)
+          if expression_path_item_exists?(head, before) || generic_template_instance_name?(head)
             selected = head
           end
         end
@@ -74504,14 +74705,14 @@ module Adamas::HIR
           candidate = "#{owner}::#{head}"
           owner_base = strip_generics_simple(owner)
           base_candidate = "#{owner_base}::#{head}"
-          if expression_path_item_exists?(candidate)
+          if expression_path_item_exists?(candidate, before)
             selected = candidate
-          elsif owner_base != owner && expression_path_item_exists?(base_candidate)
+          elsif owner_base != owner && expression_path_item_exists?(base_candidate, before)
             selected = base_candidate
           elsif last_namespace_component(strip_generics_simple(owner)) == head
             selected = owner
           else
-            selected = resolve_constant_in_ancestors(owner, head, nil, include_types: true)
+            selected = resolve_constant_in_ancestors(owner, head, before, include_types: true)
           end
           break if selected
           owner_parts = expression_path_components(owner)
@@ -74519,7 +74720,7 @@ module Adamas::HIR
           owner = owner_parts.empty? ? nil : owner_parts.join("::")
         end
       end
-      selected ||= head if expression_path_item_exists?(head)
+      selected ||= head if expression_path_item_exists?(head, before)
       return nil unless selected
 
       parts.each do |part|
@@ -74532,12 +74733,12 @@ module Adamas::HIR
         candidate = "#{owner}::#{part}"
         owner_base = strip_generics_simple(owner)
         base_candidate = "#{owner_base}::#{part}"
-        selected = if expression_path_item_exists?(candidate)
+        selected = if expression_path_item_exists?(candidate, before)
                      candidate
-                   elsif owner_base != owner && expression_path_item_exists?(base_candidate)
+                   elsif owner_base != owner && expression_path_item_exists?(base_candidate, before)
                      base_candidate
                    else
-                     resolve_constant_in_ancestors(owner, part, nil, include_types: true)
+                     resolve_constant_in_ancestors(owner, part, before, include_types: true)
                    end
         return nil unless selected
       end
@@ -74570,7 +74771,12 @@ module Adamas::HIR
       parts
     end
 
-    private def expression_path_item_exists?(name : String) : Bool
+    private def expression_path_item_exists?(name : String, before : Array(Int32)? = nil) : Bool
+      if before
+        order = @declaration_macro_namespace_orders[name]? || @source_annotation_aliases[name]?.try(&.[2]) ||
+                @source_enum_orders[name]? || @declaration_macro_constant_sources[name]?.try(&.[2])
+        return false if order && !source_declaration_order_after?(before, order)
+      end
       constant_name_exists?(name) || type_name_exists?(name) ||
         @type_aliases.has_key?(name) || @generic_templates.has_key?(name) ||
         @module_defs.has_key?(name) || @module.is_lib?(name) || name == "Void"
@@ -74653,11 +74859,11 @@ module Adamas::HIR
         if owner != scope
           qualified_name = "#{owner}::#{name}"
           return qualified_name if constant_visible_for_lookup?(qualified_name, before)
-          return qualified_name if include_types && expression_path_item_exists?(qualified_name)
+          return qualified_name if include_types && expression_path_item_exists?(qualified_name, before)
           if owner_base != owner
             qualified_name = "#{owner_base}::#{name}"
             return qualified_name if constant_visible_for_lookup?(qualified_name, before)
-            return qualified_name if include_types && expression_path_item_exists?(qualified_name)
+            return qualified_name if include_types && expression_path_item_exists?(qualified_name, before)
           end
         end
         constant_lookup_included_modules(owner, before).try &.reverse_each { |mod| queue << mod }

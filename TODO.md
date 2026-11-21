@@ -1,3 +1,26 @@
+### Qualified declaration macro expansion
+
+- [x] Resolve explicitly qualified macros in the named receiver's scope at
+  the source declaration position. Publish generated declarations in the
+  caller's lexical owner and reuse the same expansion arena through HIR
+  registration and lowering. The regression reproduces the missing generated
+  method on the parent. Crystal 1.22.3 and lazy/eager Adamas agree on two
+  native fixtures, the six-byte expansion ledger, and the diagnostics for
+  late and private macros.
+- [ ] Fresh S1-to-S2 at source seal
+  `65de717bd9dd7eea26abe4c52647503e0023fa61a359960e90c308a66c43f329`
+  reaches the existing pending `CLI#run_check` result on installed 1.22.3
+  (328s) and bundled 1.18.2 (248s). Neither run produces S2. The installed
+  run took longer than the parent. A matched timing run is needed for a
+  performance comparison.
+- [ ] The HIR run on unchanged LavinMQ, shards, and installed stdlib advances
+  beyond `Log::Metadata::Value.new(String)` to a pending
+  `LavinMQ::Etcd#put_or_get(String, String)` result from
+  `LavinMQ::Clustering::Server#password` (79s). It produces no executable.
+  Undefined ordinary calls in declaration bodies still need separate
+  validation. Both Adamas revisions accept a missing qualified method
+  rejected by Crystal.
+
 ### Type aliases from class declaration macros
 
 - [x] Register expanded aliases with their lexical class, source target, and
