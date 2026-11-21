@@ -19911,6 +19911,23 @@ module Adamas::HIR
       owners
     end
 
+    # A Flags enum also declares the constants None (0) and All (every member
+    # or'ed), after its source members, unless the source spells them
+    # (Crystal's TopLevelVisitor). `@enum_info` keeps only source members, but
+    # macro reflection must see the full constant set: Enum#member_name walks
+    # `@type.constants`, so `(Perm::Read | Perm::Write).to_s` missed "All".
+    private def flags_enum_macro_constants(members : Hash(String, Int64)) : Hash(String, Int64)
+      return members if members.has_key?("None") && members.has_key?("All")
+      constants = members.dup
+      constants["None"] = 0_i64 unless constants.has_key?("None")
+      unless constants.has_key?("All")
+        all_value = 0_i64
+        members.each_value { |value| all_value |= value }
+        constants["All"] = all_value
+      end
+      constants
+    end
+
     private def macro_owner_type_for(class_name : String) : Adamas::Compiler::Semantic::ClassSymbol?
       info = @class_info[class_name]?
       template : GenericClassTemplate? = nil
@@ -19957,9 +19974,11 @@ module Adamas::HIR
       )
 
       if enum_members
-        symbol.enum_members = enum_members
         if @flags_enum_names.includes?(class_name)
+          symbol.enum_members = flags_enum_macro_constants(enum_members)
           symbol.add_annotation(Adamas::Compiler::Semantic::AnnotationInfo.new("Flags", [] of ExprId, {} of String => ExprId))
+        else
+          symbol.enum_members = enum_members
         end
       end
 
