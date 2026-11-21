@@ -29308,3 +29308,18 @@ changes. No stdlib edits.
   `26992f9165c84f3c78841a6447076d3fca5c57e1035a5cae6e194fd010326c98`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (198.49s) and bundled 1.18.2 (203.14s). Neither run produces S2.
+
+### Source method demand for eager generic layouts (2026-11-21)
+
+- [x] Keep explicit source body lowering under the selected call's argument
+  and block bindings. Eager generic materialization continues to emit
+  allocators and layout-derived accessors. It no longer checks unrelated
+  explicit methods of an otherwise valid specialization.
+- Crystal 1.22.3 and fresh S1 match in lazy and eager HIR for unused methods,
+  valid selected class and instance methods, and both selected invalid
+  `instance_sizeof` calls. Parent eager HIR rejected the unused method.
+  The applied-generic allocator union regression also passes in both modes.
+- Fresh S1 → S2 at source seal
+  `a710be2d2add6bd6e18a2a358aa00eaaf05987d6ddb0c14f76255d86e0f73fe7`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (196.66s) and bundled 1.18.2 (201.83s). Neither run produces S2.

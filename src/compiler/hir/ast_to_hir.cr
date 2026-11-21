@@ -47524,8 +47524,9 @@ module Adamas::HIR
         STDERR.puts "[MONO] done #{specialized_name} in #{elapsed_ms.round(1)}ms"
       end
 
-      # Lowering bodies for monomorphized classes is expensive on prelude.
-      # Keep it lazy unless explicitly enabled.
+      # Eager materialization can publish the allocator and layout-derived
+      # accessors. Source method bodies need a selected call with its argument
+      # and block facts, even when their enclosing type was materialized early.
       if @eager_monomorphization
         if class_info = @class_info[specialized_name]?
           # Set current class for ivar lookup
@@ -47534,7 +47535,7 @@ module Adamas::HIR
 
           generate_allocator(specialized_name, class_info)
 
-          # Lower methods with type substitutions across all template bodies.
+          # Materialize accessors with type substitutions across reopenings.
           templates = [template] of GenericClassTemplate
           if reopenings = @generic_reopenings[base_name]?
             reopenings.each { |entry| templates << entry }
@@ -47544,14 +47545,7 @@ module Adamas::HIR
             if body = tmpl.node.body
               body.each do |expr_id|
                 member = @arena[expr_id]
-                if member.is_a?(Adamas::Compiler::Frontend::DefNode)
-                  if recovered = source_recovered_def_for(member, @arena)
-                    member = recovered
-                  end
-                end
                 case member
-                when Adamas::Compiler::Frontend::DefNode
-                  lower_selected_generic_instance_def(specialized_name, class_info, member)
                 when Adamas::Compiler::Frontend::GetterNode
                   # Getter bodies share the zero-argument shape with a direct
                   # Def, so publish only the source-selected declaration.
@@ -48237,47 +48231,6 @@ module Adamas::HIR
         # Defer constant initialization (e.g. HEADER_SIZE = offsetof(String, @c))
         # so it runs at start of __crystal_main when class info is available
         @deferred_classvar_inits << DeferredClassvarInit.new(expr_id, @arena, class_name)
-      end
-    end
-
-    # Macro calls are expanded once during registration and again while the
-    # class body is lowered.  Several calls can emit the same signature, and a
-    # replay of an earlier call must not materialize a stale body before the
-    # later registered definition is reached.  Resolve the replayed DefNode to
-    # the current registration-time owner and lower that canonical node in its
-    # saved arena.  The exact mangled key also prevents create_function from
-    # committing a replay-derived signature before the authoritative one.
-    private def lower_selected_generic_instance_def(
-      class_name : String,
-      class_info : ClassInfo,
-      member : Adamas::Compiler::Frontend::DefNode,
-    ) : Nil
-      method_name = def_method_name_from_node(member, @arena) || ""
-      return if method_name.empty?
-      return unless source_instance_zero_required_def_should_be_emitted?(class_name, member)
-
-      separator = def_receiver_is_self_from_node(member, @arena) ? "." : "#"
-      base_name = "#{class_name}#{separator}#{method_name}"
-      registered_name = registered_name_for_logical_def(base_name, member)
-      return unless registered_name
-
-      registered_def = @function_defs[registered_name]?
-      # Eager specialization walks every retained declaration, including an
-      # earlier body whose exact signature was replaced during registration.
-      # Only the final registration owner may publish this concrete body.
-      return unless registered_def.try(&.same?(member))
-
-      registered_arena = @function_def_arenas[registered_name]?
-      return unless registered_arena
-      return unless arena_map_key(registered_arena) == arena_map_key(@arena)
-
-      with_arena(registered_arena) do
-        lower_method(
-          class_name,
-          class_info,
-          registered_def.not_nil!,
-          full_name_override: registered_name,
-        )
       end
     end
 
