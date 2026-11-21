@@ -29545,3 +29545,19 @@ changes. No stdlib edits.
   still reports the pending `CLI#run_check` result on installed stdlib
   1.22.3 (203.72s) and bundled stdlib 1.18.2 (208.33s). Neither run
   produces S2.
+
+### Checked source selection for deferred module overloads (2026-11-21)
+
+- [x] Resolve deferred module calls with the ordinary overload matcher.
+  The old retry path picked the first definition for the module and method
+  name before checking the actual argument types or call shape.
+- The frozen cold replay regression selects the exact source and arena for
+  fixed and packed-rest calls and refuses an unrelated same-arity argument.
+  Three of its four cases fail on the parent. The candidate passes all 28
+  focused HIR examples, including named-block and retry-queue controls.
+- Fresh S1 → S2 at source seal
+  `21d334aef6fc0831cfec7ecc10ff700828a14a346c58e307865dd068e4d4f85f`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (208.85s) and bundled stdlib 1.18.2 (220.96s). Neither run
+  produces S2. The stdlib file-info probe reaches the same compile timeout
+  with both producers.

@@ -122451,33 +122451,6 @@ module Adamas::HIR
         func_def = @function_defs[target_name]?
         arena = @function_def_arenas[target_name]?
       end
-      # When an exact match isn't found for a module function with param suffix,
-      # try to find a compatible overload in the SAME module. This handles the case
-      # where Crystal::System::File.info?$String_Bool doesn't exist but
-      # Crystal::System::File.info?$Nil_OR_String_Bool does (registered from a
-      # different call site with a broader union param type).
-      if !func_def && name.includes?("::")
-        if suffix = name_parts.suffix
-          if !suffix.empty? && (owner = name_parts.owner) && @module_defs.has_key?(owner)
-            overloads = function_def_overloads(base_name)
-            unless overloads.empty?
-              # Only consider overloads from the same owner (not module-included)
-              overloads.each do |overload_name|
-                next unless overload_name.starts_with?(base_name)
-                next unless overload_def = @function_defs[overload_name]?
-                next if overload_name == name
-                func_def = overload_def
-                arena = @function_def_arenas[overload_name]?
-                # DON'T change target_name here. Keep it as the original `name` so
-                # the LLVM function is created under the requested name and state
-                # tracking doesn't accidentally mark the overload as Completed
-                # (which would prevent it from being lowered under its own name).
-                break
-              end
-            end
-          end
-        end
-      end
       lookup_branch : String? = if primitive_template_binding
                                   "primitive_template_source_binding"
                                 else
