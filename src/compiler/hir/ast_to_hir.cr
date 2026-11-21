@@ -99477,12 +99477,20 @@ module Adamas::HIR
               enum_name = type_name if @enum_info.try(&.has_key?(type_name))
             end
             if enum_name
-              base = enum_base_type(enum_name)
-              if val_type != base
-                cast = Cast.new(ctx.next_id, base, val_id, base, safe: false)
-                ctx.emit(cast)
-                ctx.register_type(cast.id, base)
-                val_id = cast.id
+              # With the prelude, `"#{e}"` is `e.to_s` (the member name, or
+              # the enum's own override). Only no-prelude programs, which
+              # have no Enum#to_s, print the base-integer carrier.
+              enum_ref = @no_prelude ? TypeRef::VOID : enum_type_ref(enum_name)
+              if enum_ref != TypeRef::VOID && (enum_to_s_id = lower_interpolation_to_s(ctx, val_id, enum_ref))
+                val_id = enum_to_s_id
+              else
+                base = enum_base_type(enum_name)
+                if val_type != base
+                  cast = Cast.new(ctx.next_id, base, val_id, base, safe: false)
+                  ctx.emit(cast)
+                  ctx.register_type(cast.id, base)
+                  val_id = cast.id
+                end
               end
             elsif !@no_prelude && (val_type == TypeRef::FLOAT64 || val_type == TypeRef::FLOAT32)
               # Floats stringify through stdlib Float#to_s (shortest round-trip,
@@ -151403,6 +151411,10 @@ module Adamas::HIR
       # maps to the integer class (Int32). Leave enum-tagged receivers to
       # resolve_method_call, which dispatches on the enum (`Op#to_s`, not `Int32#to_s`).
       enum_carrier = receiver_type.id > 0 && enum_carrier_receiver?(ctx, object_id, receiver_type)
+      # The receiver re-own after resolution names the enum (`Col#inspect`),
+      # never the integer class that carries it: re-owning the Object wrapper
+      # onto `Int32` printed `Col::Red.inspect` as `0`.
+      dispatch_receiver_type = enum_carrier ? enum_tracked_type(ctx, object_id) : receiver_type
       if resolved_method_name.nil? && receiver_type.id > 0 && !receiver_is_module_type && !enum_carrier
         info = @class_info_by_type_id[receiver_type.id]?
         if info
@@ -151673,7 +151685,7 @@ module Adamas::HIR
       # Re-own that exact nilary selection before any body-result demand, even
       # when no concrete ClassInfo exists (the no-prelude primitive case).
       if args.empty? && !receiver_is_module_type && !ctx.type_literal?(object_id)
-        primitive_target = selected_primitive_member_access_target(actual_name, receiver_type)
+        primitive_target = selected_primitive_member_access_target(actual_name, dispatch_receiver_type)
         if primitive_target != actual_name || @primitive_template_source_bindings.has_key?(primitive_target)
           actual_name = primitive_target
           base_method_name = strip_type_suffix(primitive_target)
@@ -151688,10 +151700,10 @@ module Adamas::HIR
         if source_name = selected_member_registry_name
           if source_def = selected_member_def
             if source_arena = selected_member_arena
-              concrete_owner = receiver_proc_owner || normalize_method_owner_name(get_type_name_from_ref(receiver_type))
+              concrete_owner = receiver_proc_owner || normalize_method_owner_name(get_type_name_from_ref(dispatch_receiver_type))
               value_wrapper_target = "#{concrete_owner}##{member_name}"
               if preserve_requested_value_self_redispatch_wrapper_owner?(
-                   value_wrapper_target, source_name, source_def, source_arena, receiver_type,
+                   value_wrapper_target, source_name, source_def, source_arena, dispatch_receiver_type,
                  )
                 actual_name = value_wrapper_target
                 base_method_name = value_wrapper_target
