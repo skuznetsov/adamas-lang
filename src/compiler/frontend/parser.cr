@@ -55,6 +55,7 @@ module Adamas
         @parsing_method_params : Bool
         @recovery_mode : Bool
         @allow_inline_rescue : Bool?
+        @inside_interpolation_payload : Bool = false
         @parser_init_trace_enabled : Bool
         @trace_abstract_char_enabled : Bool
         @trace_token_preload_enabled : Bool
@@ -10835,6 +10836,9 @@ module Adamas
             span = star_token.span.cover(@arena[value_expr].span)
             return @arena.add_typed(SplatNode.new(span, value_expr, star_token.kind == Token::Kind::StarStar))
           end
+          # Each group within an interpolation has its own expression suffixes.
+          return parse_suffixed_interpolation_expression if @inside_interpolation_payload
+
           # A grouped expression owns its suffix even when the enclosing
           # assignment RHS or postfix condition suppresses its own suffix.
           parse_postfix_if_modifier(parse_op_assign)
@@ -12307,6 +12311,10 @@ module Adamas
           # Scan the raw token bytes directly so interpolation parsing stays O(n).
           # Indexing a String by Int32 walks chars from the start each time.
           content = token.slice
+          # The lexer has already consumed this token. Advance before parsing any
+          # sub-expression so a malformed payload cannot strand the outer parser
+          # on the same StringInterpolation token during recovery.
+          advance
           hash_byte = '#'.ord.to_u8
           lbrace_byte = '{'.ord.to_u8
           rbrace_byte = '}'.ord.to_u8
@@ -12352,29 +12360,25 @@ module Adamas
             if interpolation_kind == :crystal
               i += 2
               expr_start = i
-              brace_depth = 1
-              while i < content.size && brace_depth > 0
-                Watchdog.check!
-                if content[i] == lbrace_byte
-                  brace_depth += 1
-                elsif content[i] == rbrace_byte
-                  brace_depth -= 1
-                end
-                i += 1 if brace_depth > 0
+              closing_brace = interpolation_closing_brace(content, expr_start)
+              unless closing_brace
+                emit_unexpected(token)
+                return PREFIX_ERROR
               end
 
-              expr_text = bytes_window_to_string(content, expr_start, i - expr_start)
-              expr_id = parse_interpolation_expression(expr_text)
-              return PREFIX_ERROR if @ternary_branch_depth > 0 && expr_id.invalid?
+              expr_text = bytes_window_to_string(content, expr_start, closing_brace - expr_start)
+              expr_id = parse_interpolation_expression(expr_text, token)
+              return PREFIX_ERROR if expr_id.invalid?
               pieces_b << StringPiece.expression(expr_id, expr_text)
               saw_expression = true
 
               # Move past the closing }
-              i += 1
+              i = closing_brace + 1
             else
               i += 2
               expr_start = i
               macro_depth = 1
+              macro_closed = false
               while i < content.size && macro_depth > 0
                 Watchdog.check!
                 if content[i] == dquote_byte || content[i] == squote_byte
@@ -12392,6 +12396,15 @@ module Adamas
                   next
                 end
 
+                # A closing brace in a macro comment is not the interpolation
+                # terminator. Leave the newline for the regular scanner.
+                if content[i] == hash_byte
+                  while i < content.size && content[i] != '\n'.ord.to_u8 && content[i] != '\r'.ord.to_u8
+                    i += 1
+                  end
+                  next
+                end
+
                 if i + 1 < content.size && content[i] == lbrace_byte && content[i + 1] == lbrace_byte
                   macro_depth += 1
                   i += 2
@@ -12400,7 +12413,10 @@ module Adamas
 
                 if i + 1 < content.size && content[i] == rbrace_byte && content[i + 1] == rbrace_byte
                   macro_depth -= 1
-                  break if macro_depth == 0
+                  if macro_depth == 0
+                    macro_closed = true
+                    break
+                  end
                   i += 2
                   next
                 end
@@ -12408,9 +12424,14 @@ module Adamas
                 i += 1
               end
 
+              unless macro_closed
+                emit_unexpected(token)
+                return PREFIX_ERROR
+              end
+
               expr_text = bytes_window_to_string(content, expr_start, i - expr_start)
-              expr_id = parse_interpolation_expression(expr_text)
-              return PREFIX_ERROR if @ternary_branch_depth > 0 && expr_id.invalid?
+              expr_id = parse_interpolation_expression(expr_text, token)
+              return PREFIX_ERROR if expr_id.invalid?
               pieces_b << StringPiece.expression(expr_id, expr_text)
               saw_expression = true
 
@@ -12419,7 +12440,6 @@ module Adamas
             end
           end
 
-          advance
           if saw_expression
             @arena.add_typed(StringInterpolationNode.new(
               token.span,
@@ -12428,6 +12448,115 @@ module Adamas
           else
             @arena.add_typed(StringNode.new(token.span, token.slice))
           end
+        end
+
+        # Find the matching brace for an interpolation payload while respecting
+        # braces inside quoted literals and line comments. The scanner consumes
+        # bytes only; the sub-parser remains responsible for validating grammar.
+        private def interpolation_closing_brace(content : Slice(UInt8), start : Int32) : Int32?
+          hash_byte = '#'.ord.to_u8
+          lbrace_byte = '{'.ord.to_u8
+          rbrace_byte = '}'.ord.to_u8
+          dquote_byte = '"'.ord.to_u8
+          squote_byte = '\''.ord.to_u8
+          backslash_byte = '\\'.ord.to_u8
+          depth = 1
+          i = start
+
+          while i < content.size
+            Watchdog.check!
+            byte = content[i]
+
+            if byte == dquote_byte || byte == squote_byte
+              quote = byte
+              i += 1
+              while i < content.size
+                current = content[i]
+                if current == backslash_byte && i + 1 < content.size
+                  i += 2
+                  next
+                end
+                i += 1
+                break if current == quote
+              end
+              next
+            end
+
+            if byte == hash_byte
+              while i < content.size && content[i] != '\n'.ord.to_u8 && content[i] != '\r'.ord.to_u8
+                i += 1
+              end
+              next
+            end
+
+            if byte == '%'.ord.to_u8
+              if literal_end = interpolation_percent_literal_end(content, i)
+                i = literal_end
+                next
+              end
+            end
+
+            if byte == lbrace_byte
+              depth += 1
+            elsif byte == rbrace_byte
+              depth -= 1
+              return i if depth == 0
+            end
+            i += 1
+          end
+
+          nil
+        end
+
+        # Percent literals can contain a closing `}` that belongs to their
+        # delimiter (for example `%q(})` inside `#{...}`). Match the subset
+        # recognized by the frontend lexer and skip its balanced payload.
+        private def interpolation_percent_literal_end(content : Slice(UInt8), start : Int32) : Int32?
+          open_index = start + 1
+          return nil if open_index >= content.size
+
+          kind = content[open_index]
+          if kind == 'q'.ord.to_u8 || kind == 'Q'.ord.to_u8 || kind == 'r'.ord.to_u8 ||
+             kind == 'w'.ord.to_u8 || kind == 'i'.ord.to_u8
+            open_index += 1
+            return nil if open_index >= content.size
+          end
+
+          open = content[open_index]
+          unless open == '('.ord.to_u8 || open == '['.ord.to_u8 || open == '{'.ord.to_u8 ||
+                 open == '<'.ord.to_u8 || open == '|'.ord.to_u8
+            return nil
+          end
+
+          close = case open
+                  when '('.ord.to_u8 then ')'.ord.to_u8
+                  when '['.ord.to_u8 then ']'.ord.to_u8
+                  when '{'.ord.to_u8 then '}'.ord.to_u8
+                  when '<'.ord.to_u8 then '>'.ord.to_u8
+                  else open
+                  end
+
+          nesting = 0
+          i = open_index + 1
+          while i < content.size
+            byte = content[i]
+            if byte == '\\'.ord.to_u8 && i + 1 < content.size
+              i += 2
+              next
+            end
+
+            if open != close && byte == open
+              nesting += 1
+            elsif byte == close
+              if nesting == 0
+                return i + 1
+              end
+              nesting -= 1
+            end
+            i += 1
+          end
+
+          nil
         end
 
         # Crystal concatenates adjacent string literals into a single literal:
@@ -12569,22 +12698,173 @@ module Adamas
 
         # Helper: Parse expression text from interpolation
         # Creates sub-parser with SHARED arena (no copying needed!)
-        private def parse_interpolation_expression(expr_text : String) : ExprId
+        private def parse_interpolation_expression(expr_text : String, owner_token : Token) : ExprId
           # Create sub-parser that adds nodes to OUR arena
           sub_lexer = Lexer.new(expr_text)
           @arena.retain_source(expr_text)
           sub_parser = Parser.new(sub_lexer, @arena, ternary_branch_depth: @ternary_branch_depth)
 
           # Parse expression - nodes go directly into our arena
-          expr_id = sub_parser.parse_expression(0)
-          if @ternary_branch_depth > 0 && (expr_id.invalid? || !sub_parser.diagnostics.empty?)
-            # Sub-parser offsets are relative to the interpolation payload.
-            # Report at the enclosing token instead of silently losing failure.
-            emit_unexpected(current_token)
+          expr_id = sub_parser.parse_interpolation_payload
+          if expr_id.invalid? || !sub_parser.diagnostics.empty?
+            # Sub-parser offsets are relative to the retained payload source.
+            # Report against the enclosing token, which is already consumed for
+            # parser progress, in every context rather than only ternaries.
+            emit_unexpected(owner_token)
             return PREFIX_ERROR
           end
 
-          expr_id # Already in our arena
+          expr_id # Already in our arena; the payload source is retained above.
+        end
+
+        # Interpolation contains exactly one complete expression. Do not accept
+        # a valid prefix while ignoring an assignment or malformed suffix.
+        protected def parse_interpolation_payload : ExprId
+          @inside_interpolation_payload = true
+          loop do
+            case current_token.kind
+            when Token::Kind::Whitespace, Token::Kind::Comment, Token::Kind::Newline
+              advance
+            else
+              break
+            end
+          end
+          expr_id = parse_suffixed_interpolation_expression
+          return PREFIX_ERROR if expr_id.invalid?
+          loop do
+            case current_token.kind
+            when Token::Kind::Whitespace, Token::Kind::Comment, Token::Kind::Newline
+              advance
+            else
+              break
+            end
+          end
+          unless current_token.kind == Token::Kind::EOF
+            emit_unexpected(current_token)
+            return PREFIX_ERROR
+          end
+          expr_id
+        ensure
+          @inside_interpolation_payload = false
+        end
+
+        private def parse_suffixed_interpolation_expression : ExprId
+          # Rescue and ensure belong to this expression, outside op-assign.
+          expression = without_inline_rescue do
+            without_postfix_modifiers { parse_op_assign }
+          end
+          return PREFIX_ERROR if expression.invalid?
+          parse_interpolation_suffixes(expression)
+        end
+
+        # Apply Crystal's same-level expression suffixes from left to right.
+        # Rescue and ensure wrap only an assignment's value, matching Crystal's
+        # parse_expression_suffix behavior; if/unless wrap the complete expression.
+        private def parse_interpolation_suffixes(initial : ExprId) : ExprId
+          expr_id = initial
+
+          loop do
+            stmt_span = node_span(expr_id)
+            skip_trivia
+            token = current_token
+            break if token.span.start_line > stmt_span.end_line
+
+            case token.kind
+            when Token::Kind::If, Token::Kind::Unless
+              advance
+              skip_trivia
+              condition = without_inline_rescue do
+                without_postfix_modifiers { parse_op_assign }
+              end
+              return PREFIX_ERROR if condition.invalid?
+
+              span = stmt_span.cover(node_span(condition))
+              body = [expr_id]
+              expr_id = if token.kind == Token::Kind::If
+                          @arena.add_typed(IfNode.new(span, condition, body, nil, Array(ExprId).new(0)))
+                        else
+                          @arena.add_typed(UnlessNode.new(span, condition, body, Array(ExprId).new(0)))
+                        end
+            when Token::Kind::While, Token::Kind::Until
+              emit_unexpected(token)
+              return PREFIX_ERROR
+            when Token::Kind::Rescue
+              advance
+              handler = without_inline_rescue do
+                without_postfix_modifiers { parse_op_assign }
+              end
+              return PREFIX_ERROR if handler.invalid?
+
+              handler_span = token.span.cover(node_span(handler))
+              clause = RescueClause.new(nil, nil, [handler], handler_span)
+              expr_id = wrap_interpolation_handler(expr_id, token, [clause], nil)
+            when Token::Kind::Ensure
+              advance
+              cleanup = without_inline_rescue do
+                without_postfix_modifiers { parse_op_assign }
+              end
+              return PREFIX_ERROR if cleanup.invalid?
+
+              expr_id = wrap_interpolation_handler(expr_id, token, nil, [cleanup])
+            else
+              break
+            end
+          end
+
+          expr_id
+        end
+
+        private def wrap_interpolation_handler(
+          expr_id : ExprId,
+          suffix_token : Token,
+          rescue_clauses : Array(RescueClause)?,
+          ensure_body : Array(ExprId)?,
+        ) : ExprId
+          if assignment = @arena[expr_id].as?(AssignNode)
+            value = wrap_interpolation_handler_value(assignment.value, suffix_token, rescue_clauses, ensure_body)
+            span = assignment.span.cover(node_span(value))
+            return @arena.add_typed(AssignNode.new(span, assignment.target, value))
+          end
+
+          wrap_interpolation_handler_value(expr_id, suffix_token, rescue_clauses, ensure_body)
+        end
+
+        private def wrap_interpolation_handler_value(
+          value : ExprId,
+          suffix_token : Token,
+          rescue_clauses : Array(RescueClause)?,
+          ensure_body : Array(ExprId)?,
+        ) : ExprId
+          end_span = suffix_token.span
+          if clauses = rescue_clauses
+            if last_clause = clauses.last?
+              end_span = last_clause.span
+            end
+          elsif body = ensure_body
+            if last_expr = body.last?
+              end_span = node_span(last_expr)
+            end
+          end
+
+          span = node_span(value).cover(end_span)
+          if !ensure_body.nil?
+            if existing = @arena[value].as?(BeginNode)
+              if !existing.rescue_clauses.nil? || !existing.ensure_body.nil?
+                # Crystal's suffix parser attaches ensure to an existing
+                # exception handler, replacing its ensure body. Rescue remains
+                # nested because each rescue suffix creates a new handler.
+                return @arena.add_typed(BeginNode.new(
+                  span,
+                  existing.body,
+                  existing.rescue_clauses,
+                  existing.else_body,
+                  ensure_body
+                ))
+              end
+            end
+          end
+
+          @arena.add_typed(BeginNode.new(span, [value], rescue_clauses, nil, ensure_body))
         end
 
         # Avoid Slice#[] window extraction here. Self-hosted stage2 has produced

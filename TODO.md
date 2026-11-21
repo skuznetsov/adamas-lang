@@ -1,3 +1,20 @@
+### String interpolation expression and delimiter ownership
+
+- [x] Parse the entire interpolation payload as an expression with assignment
+  and postfix modifiers. Keep the delimiter scanner aware of quoted and percent
+  literals, nested braces, and comments. Preserve the enclosing arena and the
+  left-to-right evaluation of statement modifiers. Crystal 1.22.3 and Adamas in
+  lazy and eager HIR agree on three executable fixtures and five malformed
+  payloads. Ten parser examples, the compiler CLI source, and the adjacent
+  escape, forwarding, and macro-argument regressions pass in both modes.
+- [ ] Unify the lexer and sub-parser's interpolation boundary handling. The
+  focused suites cover the listed delimiter forms. Combinations such as
+  regex literals containing braces need their own parity witnesses.
+- [ ] Fresh S1-to-S2 runs at source seal
+  `0e2a4288aa36f2a09d0d098e3f18842de496a02fca527747a6c3f84df2ad7f51`
+  reach the existing pending `CLI#run_check` result on installed Crystal
+  1.22.3 (207s) and bundled Crystal 1.18.2 (217s). Neither produces S2.
+
 ### Qualified declaration macro expansion
 
 - [x] Resolve explicitly qualified macros in the named receiver's scope at
