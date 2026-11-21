@@ -1520,6 +1520,12 @@ module Adamas::HIR
       end
     end
 
+    private record GeneratedAllocatorBody,
+      function : Function,
+      revision : UInt64,
+      owner : String,
+      restricted_initializer : Tuple(String, Adamas::Compiler::Frontend::Visibility)?
+
     # Retain the exact source binding and ABI shape of a private synthesized
     # allocator so a later layout invalidation can recreate the same target.
     private class GeneratedAllocatorLayoutRecipe
@@ -8873,7 +8879,7 @@ module Adamas::HIR
 
     # Track which allocators have been generated (to avoid duplicates for reopened classes)
     @generated_allocators : Set(String)
-    @generated_allocator_layout_bodies = {} of String => Tuple(Adamas::HIR::Function, UInt64, String)
+    @generated_allocator_layout_bodies = {} of String => GeneratedAllocatorBody
     @generated_allocator_calls = {} of {Adamas::HIR::Function, ValueId} => String
     @generated_allocator_layout_recipes = {} of String => GeneratedAllocatorLayoutRecipe
     @deferred_allocator_overload_targets = Set(String).new
@@ -13714,7 +13720,10 @@ module Adamas::HIR
       current_base = protected_owner_identity(current_name)
       owner_base = protected_owner_identity(owner_name)
       return true if current_base == owner_base
-      return true if class_inherits_from?(current_base, owner_base) || class_inherits_from?(owner_base, current_base)
+      # Compare generic declarations without discarding the concrete chains
+      # that connect a specialization to its inherited declaration.
+      return true if get_ancestor_chain(current_name).any? { |parent| protected_owner_identity(parent) == owner_base }
+      return true if get_ancestor_chain(owner_name).any? { |parent| protected_owner_identity(parent) == current_base }
       # A module's singleton/instance method may call a protected method on an
       # instance of a class that includes that module.  The module is not in
       # the class hierarchy, so inheritance-only checks reject valid calls
@@ -13753,12 +13762,13 @@ module Adamas::HIR
       source_def : Adamas::Compiler::Frontend::DefNode? = nil,
       static_receiver : String? = nil,
       explicit_receiver : Bool = false,
+      selected_visibility : Adamas::Compiler::Frontend::Visibility? = nil,
     ) : Nil
       return unless receiver_id || static_receiver
       return unless explicit_receiver || callee_node.is_a?(Adamas::Compiler::Frontend::MemberAccessNode)
       return if explicit_self_receiver
 
-      visibility = source_def ? source_def.visibility : function_visibility(target_name, call_arg_count)
+      visibility = source_def ? source_def.visibility : selected_visibility || function_visibility(target_name, call_arg_count)
       return unless visibility
 
       target_base = strip_type_suffix(target_name)
@@ -13780,6 +13790,23 @@ module Adamas::HIR
         STDERR.puts "[VIS_RAISE] target=#{target_name} recv=#{receiver_type} func=#{ctx.function.name} cur_class=#{@current_class || ""} cur_method=#{@current_method || ""} owner=#{owner_name} span=#{node.span.start_offset}:#{node.span.end_offset}" if env_get("DEBUG_VIS_RAISE")
         raise LoweringError.new("protected method '#{method_name}' called for #{receiver_type}", node)
       end
+    end
+
+    private def validate_generated_allocator_visibility!(
+      ctx : LoweringContext,
+      node : Adamas::Compiler::Frontend::Node,
+      callee : Adamas::Compiler::Frontend::Node,
+      target : String,
+      explicit_self : Bool,
+      arg_count : Int32,
+    ) : Nil
+      proof = current_generated_allocator_body(target)
+      return unless proof && (initializer = proof.restricted_initializer)
+      source_name, visibility = initializer
+      validate_call_visibility!(
+        ctx, node, callee, nil, "new", source_name, explicit_self, arg_count,
+        static_receiver: method_owner_from_name(source_name), selected_visibility: visibility,
+      )
     end
 
     private def collect_subclasses(parents : Array(String)) : Array(String)
@@ -47492,7 +47519,7 @@ module Adamas::HIR
       # A source-bound private target can be the only generated allocator body
       # for its owner, bypassing the base allocator's owner bookkeeping.
       @generated_allocator_layout_bodies.each_value do |proof|
-        owner = proof[2]
+        owner = proof.owner
         stripped = strip_generic_args(owner)
         if owner == class_name || (!exact_owner_only && (owner == owner_base || stripped == class_name || stripped == owner_base))
           owners << owner
@@ -47506,9 +47533,9 @@ module Adamas::HIR
         # clearing the owner flag while retaining a completed .new body makes
         # regeneration silently reuse its old field initialization.
         @generated_allocator_layout_bodies.to_a.each do |function_name, proof|
-          next unless proof[2] == owner
+          next unless proof.owner == owner
           function = @module.function_by_name(function_name)
-          if function && function.same?(proof[0]) && function.body_revision == proof[1] &&
+          if function && function.same?(proof.function) && function.body_revision == proof.revision &&
              !function_state(function_name).in_progress?
             remove_hir_function(function_name)
             clear_function_state(function_name)
@@ -50241,6 +50268,7 @@ module Adamas::HIR
       # Call initialize if it exists, passing through the parameters
       # Use inheritance-aware resolution to find initialize in parent classes
       initializer_return_type : TypeRef? = nil
+      restricted_initializer : Tuple(String, Adamas::Compiler::Frontend::Visibility)? = nil
       init_base_name = resolve_method_with_inheritance(class_name, "initialize")
       if init_base_name
         # Mangle the initialize call with parameter types
@@ -50319,6 +50347,7 @@ module Adamas::HIR
         unless init_function && @module.has_function_with_body?(init_name)
           raise LoweringError.new("missing completed initializer body before allocator call: #{init_name}")
         end
+        restricted_initializer = restricted_allocator_initializer(class_name, init_function)
         initializer_return_type = init_function.return_type
         init_call = Call.with_receiver(ctx.next_id, initializer_return_type.not_nil!, alloc.id, init_name, init_call_args)
         ctx.emit(init_call)
@@ -50358,7 +50387,9 @@ module Adamas::HIR
         ctx.terminate(Return.new(alloc.id))
       end
       register_function_type(func_name, allocator_return_type, allow_explicit_replacement: true)
-      @generated_allocator_layout_bodies[func_name] = {func, func.body_revision, class_name}
+      @generated_allocator_layout_bodies[func_name] = GeneratedAllocatorBody.new(
+        func, func.body_revision, class_name, restricted_initializer,
+      )
 
       # Generate instance #new wrapper for cases where type literals are lowered as receivers.
       instance_name = allocator_instance_new_name_for(class_name)
@@ -51406,6 +51437,7 @@ module Adamas::HIR
 
       initializer_return_type : TypeRef? = nil
       initializer_call_contract : GeneratedAllocatorInitializerCall? = nil
+      restricted_initializer : Tuple(String, Adamas::Compiler::Frontend::Visibility)? = nil
       init_base_name = resolve_method_with_inheritance(class_name, "initialize")
       if init_base_name
         init_allocator_params = if forwarded_block_index = forwarded_initializer_block_index
@@ -51680,6 +51712,7 @@ module Adamas::HIR
           if initializer_source
             initializer_call_contract = GeneratedAllocatorInitializerCall.new(init_call, init_function, initializer_source)
           end
+          restricted_initializer = restricted_allocator_initializer(class_name, init_function, initializer_source)
           ctx.terminate(Unreachable.new) if noreturn_type?(initializer_return_type.not_nil!)
         end
       end
@@ -51692,7 +51725,9 @@ module Adamas::HIR
       func.return_type = allocator_return_type
       ctx.terminate(Return.new(alloc.id)) unless noreturn_type?(allocator_return_type)
       register_function_type(overload_name, allocator_return_type, allow_explicit_replacement: true)
-      @generated_allocator_layout_bodies[overload_name] = {func, func.body_revision, class_name}
+      @generated_allocator_layout_bodies[overload_name] = GeneratedAllocatorBody.new(
+        func, func.body_revision, class_name, restricted_initializer,
+      )
       selected_layout_target = selected_init_target.try do |selected|
         source_arena = selected.source_arena || resolve_arena_for_def(selected.def_node, @arena)
         SelectedCallTarget.new(selected.symbol_name, selected.def_node, source_arena)
@@ -62616,11 +62651,11 @@ module Adamas::HIR
           func, func.body_revision, source_proof[2], source_proof[3], source_proof[4], source_proof[5],
         }
       end
-      if layout_proof && layout_proof[0].same?(func) && layout_proof[1] == revision &&
+      if layout_proof && layout_proof.function.same?(func) && layout_proof.revision == revision &&
          @generated_allocator_layout_bodies[func.name]? == layout_proof
-        @generated_allocator_layout_bodies[func.name] = {
-          func, func.body_revision, layout_proof[2],
-        }
+        @generated_allocator_layout_bodies[func.name] = GeneratedAllocatorBody.new(
+          func, func.body_revision, layout_proof.owner, layout_proof.restricted_initializer,
+        )
       end
     end
 
@@ -73432,13 +73467,47 @@ module Adamas::HIR
     # with the same spelling cannot borrow it, and layout invalidation removes
     # it together with the exact generated body.
     private def materialized_generated_allocator(name : String) : Function?
+      current_generated_allocator_body(name).try(&.function)
+    end
+
+    private def current_generated_allocator_body(name : String) : GeneratedAllocatorBody?
       proof = @generated_allocator_layout_bodies[name]?
       return nil unless proof
       function = @module.function_by_name(name)
-      return nil unless function && function.same?(proof[0]) &&
-                        function.body_revision == proof[1] &&
+      return nil unless function && function.same?(proof.function) &&
+                        function.body_revision == proof.revision &&
                         @module.has_function_with_body?(name)
-      function
+      proof
+    end
+
+    # A synthesized new inherits the selected initializer declaration's
+    # visibility. Keep it on this generated body so a sibling overload or a
+    # later explicit new reusing the symbol cannot borrow the restriction.
+    private def restricted_allocator_initializer(
+      allocator_owner : String,
+      function : Function,
+      selected : SelectedCallTarget? = nil,
+    ) : Tuple(String, Adamas::Compiler::Frontend::Visibility)?
+      source = @materialized_initializer_sources[function.name]?
+      if selected
+        name, definition = selected.symbol_name, selected.def_node
+      elsif source && source.function.same?(function)
+        name, definition = source.source_name, source.source_def
+      else
+        name, definition = function.name, @function_defs[function.name]?
+      end
+      visibility = definition.try(&.visibility)
+      return nil unless visibility && !visibility.public?
+
+      # Crystal installs a fresh new on a generic type and on a subclass of
+      # a generic instance. Other subclasses inherit the ancestor's new.
+      owner = method_owner_from_name(name)
+      if template = @generic_templates[protected_owner_identity(allocator_owner)]?
+        owner = "#{template.name}(#{template.type_params.join(", ")})"
+      elsif owner != allocator_owner && get_ancestor_chain(allocator_owner).any? { |parent| generic_template_instance_name?(parent) }
+        owner = allocator_owner
+      end
+      {"#{owner}.new", visibility}
     end
 
     # Recursive lowering and layout replay can finish a wrapper after its
@@ -132580,6 +132649,9 @@ module Adamas::HIR
                 source_initializer_entry,
               )
               allocator_call_shape_result_type = class_info.type_ref
+              validate_generated_allocator_visibility!(
+                ctx, node, callee_node, allocator_call_shape_target, explicit_self_receiver, args.size,
+              )
               if source_only_allocator && !has_unknown_arg_types &&
                  !@module.has_function_with_body?(allocator_call_shape_target)
                 actual_names = arg_types.map { |type| get_type_name_from_ref(type) }.join(", ")
@@ -132600,6 +132672,10 @@ module Adamas::HIR
         allocator_explicit_new_call = explicit_new
         if explicit_new && explicit_match
           matched_def = explicit_match[1]
+          validate_call_visibility!(
+            ctx, node, callee_node, receiver_id, method_name, explicit_match[0], explicit_self_receiver, args.size,
+            source_def: matched_def, static_receiver: method_owner_from_name(explicit_match[0]),
+          )
           if ENV.has_key?("DEBUG_CALL_PARAM_INFO")
             STDERR.puts "[CALL_PARAM_INFO] phase=explicit_new lookup=#{full_method_name || base_method_name} entry=#{explicit_match[0]} base=#{base_method_name} method=#{method_name}"
           end
@@ -155874,7 +155950,7 @@ module Adamas::HIR
         if env_get("DEBUG_IVAR_ACCESS")
           STDERR.puts "[IVAR_ACCESS] static_call member=#{member_name} class=#{class_name_str}"
         end
-        return lower_static_member_access_call(ctx, class_name_str, member_name)
+        return lower_static_member_access_call(ctx, class_name_str, member_name, node, explicit_self_receiver)
       end
 
       # Detect ptr.value.field pattern (READ): use pointer directly for FieldGet
@@ -156254,7 +156330,7 @@ module Adamas::HIR
           if type_literal_name_id = lower_type_literal_name_query(ctx, class_name, member_name, object_id)
             return type_literal_name_id
           end
-          return lower_static_member_access_call(ctx, class_name, member_name)
+          return lower_static_member_access_call(ctx, class_name, member_name, node, explicit_self_receiver)
         end
       end
 
@@ -159220,6 +159296,8 @@ module Adamas::HIR
       ctx : LoweringContext,
       class_name_str : String,
       member_name : String,
+      node : Adamas::Compiler::Frontend::MemberAccessNode,
+      explicit_self : Bool,
     ) : ValueId
       lookup_class_name = class_name_str.starts_with?("::") ? strip_absolute_name_prefix(class_name_str) : class_name_str
       if type_literal_name_id = lower_type_literal_name_query(ctx, lookup_class_name, member_name)
@@ -159272,10 +159350,15 @@ module Adamas::HIR
           if explicit_new
             source_new_entry = explicit_new
             full_method_name = explicit_new[0]
+            validate_call_visibility!(
+              ctx, node, node, nil, member_name, full_method_name, explicit_self, 0,
+              source_def: explicit_new[1], static_receiver: method_owner_from_name(full_method_name),
+            )
           else
             generate_allocator(class_name_str, class_info, zero_arg_types, force: true)
             zero_arg_target = allocator_generated_target_name_for_call(class_name_str, zero_arg_types)
             if @module.has_function_with_body?(zero_arg_target)
+              validate_generated_allocator_visibility!(ctx, node, node, zero_arg_target, explicit_self, 0)
               full_method_name = zero_arg_target
               generated_allocator_target = zero_arg_target
             end

@@ -29698,3 +29698,21 @@ changes. No stdlib edits.
   `565addfc437a78d9306f69a667d64801b22ccb4e7abc31815cb62a5a4c115a02`
   reaches the existing pending `CLI#run_check` result on installed stdlib
   1.22.3 (211.36s) and bundled stdlib 1.18.2 (208.77s). Neither run produces S2.
+
+### Constructor visibility at call selection (2026-11-21)
+
+- [x] Carry the selected initializer's access restriction on the generated
+  allocator body and check it when selecting `new`. Keep the proof tied to
+  the body revision and check explicitly declared constructors at selection.
+- Crystal 1.22.3 and fresh S1 agree in lazy and eager HIR on allowed calls
+  and nine rejections, including keyword arguments, inherited constructors,
+  generic protected access, and a private call inside `instance_sizeof`.
+  The class instance-size suite passes in both modes. Two neighboring
+  constructor regressions reproduce the same diagnostics on the parent.
+- Fresh S1 → S2 at source seal
+  `b417a99d7166b576f1d75f1e8022e3abc2efd35d1cde1188b1ec030d9a3d8dfa`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (223.24s) and bundled stdlib 1.18.2 (207.69s). Neither run produces S2.
+- [ ] Make standalone `typeof` validate calls through the same source
+  selection. The AST-only query still accepts `typeof(Hidden.new(1_i64))`
+  for a private initializer disallowed by Crystal.
