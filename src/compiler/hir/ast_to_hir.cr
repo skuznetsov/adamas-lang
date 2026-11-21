@@ -117699,6 +117699,16 @@ module Adamas::HIR
       # Require the exact selected declaration; a family primitive entry alone
       # cannot exempt an ordinary sibling overload from validation.
       return false if source_owned_bodyless_primitive_target?(name)
+      # A module instance method with only class includers has a body for each
+      # concrete receiver layout. The module symbol names the dispatch slot,
+      # so asking the direct-result worklist to materialize it can never settle.
+      # The virtual call still demands and checks the concrete methods.
+      if name.includes?('#')
+        target = parse_method_name(name)
+        if target.is_instance && @hierarchy.module?(target.owner) && @hierarchy.class_only_includers?(target.owner)
+          return false
+        end
+      end
       if @suppress_force_lower_return_type_depth > 0
         # Inline-yield fallback suppresses recursive return discovery while it
         # is assembling the callback. An explicit bypass remains safe for an

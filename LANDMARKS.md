@@ -27777,3 +27777,28 @@ sync capability changes. Rollback is the isolated incremental-sync commit.
 ### LLVM function census and abstract dispatch demand
 
 The July branch introduced streaming function comparison and root-based reachability analysis. Its evidence packets retain the original source revisions. The associated MIR pass limits synthetic ancestor dispatchers to canonical targets demanded by HIR. Typed-only and descendant-only targets have separate regression cases in `spec/mir/hir_to_mir_spec.cr`. Recheck emitted behavior and reachability when either target discovery or MIR synthesis changes.
+
+### Class-only module dispatch slots have concrete result owners
+
+`Fiber::ExecutionContext::Scheduler#leave_syscall?(UInt32)` is a virtual
+slot. Its implementations need the layouts of the concrete includers.
+The direct-result worklist used to record a depth refusal for the module
+symbol before the body materializer could decline it. Retrying the symbol
+even at depth zero cannot publish its body. The return-type request now
+uses the same class-only layout criterion before recording a refusal.
+The existing dispatch fanout still demands and checks the concrete bodies.
+
+The depth-bound HIR negative witness and both concrete receiver controls
+are in `spec/hir/module_dispatch_result_demand_spec.cr` and
+`regression_tests/module_dispatch_result_repro.sh`. The stock-prelude
+`Socket::Addrinfo.tcp` witness runs under Crystal 1.22.3. Fresh S1 advances
+past the Scheduler suspension and reports unsupported `AsmNode`. The
+paired S1-to-S2 receipts in `nov21-virtual-module-result-dual` use source
+seal `af3ca1a55f3336210598fd6f01f37dd4123505b5e0a9c234f03a68970463e9ac`.
+Both runs still stop in `CLI#run_check`. The diagnostic capture
+`nov21-suspension-frontier-cli` reaches the concrete
+`SymbolCollector#handle_class` with its exact current replay at depth zero.
+That edge has a possible physical body and a different unresolved demand.
+Refresh this evidence if module includer layout, virtual target discovery,
+or the retry eligibility criterion changes. Rollback is the atomic commit
+that introduces these tests and the direct-result guard.

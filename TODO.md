@@ -29756,3 +29756,26 @@ changes. No stdlib edits.
 - [ ] Make standalone `typeof` validate calls through the same source
   selection. The AST-only query still accepts `typeof(Hidden.new(1_i64))`
   for a private initializer disallowed by Crystal.
+
+### Direct result replay for virtual module calls (2026-11-21)
+
+- [x] Keep class-only module dispatch slots out of direct-result replay.
+  The concrete class bodies still carry the result and argument checks.
+  The parent queues the module slot at the depth cap even though the body
+  materializer requires a concrete class layout.
+- The focused HIR spec fails on the parent and passes with 13 adjacent replay
+  checks. Crystal 1.22.3 and fresh S1 agree on two concrete receivers and
+  reject invalid arguments and invalid return bodies. The socket witness
+  advances from the Scheduler result suspension to an unsupported AsmNode.
+- Fresh S1 → S2 at source seal
+  `af3ca1a55f3336210598fd6f01f37dd4123505b5e0a9c234f03a68970463e9ac`
+  stops at the existing pending `CLI#run_check` result with installed stdlib
+  1.22.3 (208.45s) and bundled stdlib 1.18.2 (206.44s).
+- [ ] Trace the concrete `SymbolCollector#handle_class` replay through its
+  pending child demands. The original edge has an exact current invocation
+  at depth zero and still has no body after retry.
+- [ ] Isolate the unsupported inline assembly in the socket witness. The
+  unchanged LavinMQ frontend still reports the outer `Etcd#put_or_get`
+  suspension. Its diagnostic retry now stops at
+  `Socket::Family.from_value(Int32)` from `Socket::Addrinfo#initialize`.
+  Object emission, linking, runtime, and tests remain open.
