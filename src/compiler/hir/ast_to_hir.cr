@@ -33366,6 +33366,9 @@ module Adamas::HIR
           return TypeRef::CHAR if right_type.nil? || integer_like_type_ref?(right_type)
         end
         if left_type && right_type
+          if op == "/" && (division_type = primitive_numeric_division_result_type(left_type, right_type))
+            return division_type
+          end
           if result_type = primitive_integer_binary_result_type(op, left_type, right_type)
             return result_type
           end
@@ -54849,6 +54852,21 @@ module Adamas::HIR
       else
         nil
       end
+    end
+
+    # Crystal's `/` is float division for every primitive numeric pair:
+    # `Int#/(Int) : Float64` and `Int#/(Float32) : Float32` come from
+    # `Number.expand_div`, Float32 keeps Float32 against integers, and any
+    # Float64 operand yields Float64. The left operand type is never the
+    # result for an integer receiver.
+    private def primitive_numeric_division_result_type(left : TypeRef, right : TypeRef) : TypeRef?
+      left_float = left == TypeRef::FLOAT32 || left == TypeRef::FLOAT64
+      right_float = right == TypeRef::FLOAT32 || right == TypeRef::FLOAT64
+      return nil unless left_float || signed_integer_primitive?(left) || unsigned_integer_type?(left)
+      return nil unless right_float || signed_integer_primitive?(right) || unsigned_integer_type?(right)
+      return TypeRef::FLOAT64 if left == TypeRef::FLOAT64 || right == TypeRef::FLOAT64
+      return TypeRef::FLOAT32 if left_float || right_float
+      TypeRef::FLOAT64
     end
 
     private def lower_signed_floor_div_primitive(
@@ -103153,6 +103171,8 @@ module Adamas::HIR
                       # (e.g. `String::Formatter#consume_number` using `num *= 10`) would see
                       # a `Char | Int32` union and silently read the type-id as the value.
                       TypeRef::INT32
+                    elsif op_str == "/" && (division_type = primitive_numeric_division_result_type(left_type, ctx.type_of(right_id)))
+                      division_type
                     else
                       primitive_integer_binary_result_type(op_str, left_type, ctx.type_of(right_id)) || left_type
                     end

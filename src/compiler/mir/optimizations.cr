@@ -489,6 +489,14 @@ module Adamas::MIR
 
         left_const = constants[inst.left]
         right_const = constants[inst.right]
+        # A float-typed result over integer operands is Crystal's `Int#/`
+        # (`Float64.new(self) / Float64.new(other)`, Float32 likewise): the
+        # backend converts the operands, so the fold must too. Folding with
+        # integer semantics produced an Int64 payload in a float Constant.
+        if inst.type == TypeRef::FLOAT32 || inst.type == TypeRef::FLOAT64
+          left_const = float_fold_operand(left_const, inst.type)
+          right_const = float_fold_operand(right_const, inst.type)
+        end
         result = fold_binary(inst.op, left_const, right_const)
         if ENV["MIR_CF_DEBUG"]?
           STDERR.puts "[MIR_CF] op=#{inst.op} left=#{left_const} left_class=#{left_const.class} right=#{right_const} right_class=#{right_const.class} result=#{result.inspect}"
@@ -509,6 +517,15 @@ module Adamas::MIR
       end
 
       nil
+    end
+
+    private def float_fold_operand(value : Int64 | UInt64 | Float64 | Bool | Nil, float_type : TypeRef) : Int64 | UInt64 | Float64 | Bool | Nil
+      case value
+      when Int64, UInt64
+        float_type == TypeRef::FLOAT32 ? value.to_f32.to_f64 : value.to_f64
+      else
+        value
+      end
     end
 
     private def fold_binary(op : BinOp, left, right) : (Int64 | UInt64 | Float64 | Bool)?
