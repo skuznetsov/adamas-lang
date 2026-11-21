@@ -41,6 +41,29 @@ def local_type_id(value : FlowRoot) : Int32
   type_id(typeof(value))
 end
 
+def annotated_left : FlowConstraint
+  FlowLeft.new(1_i64, 2_i64)
+end
+
+def annotated_right(head : Int64) : FlowRoot
+  LibC.exit(49) if head == 0_i64
+  FlowRight.new(head, 4_i64, 5_i64)
+end
+
+def annotated_upcast : FlowRoot
+  FlowLeft.new(1_i64, 2_i64).as(FlowRoot)
+end
+
+class FlowBuilder
+  def self.left : FlowRoot
+    FlowLeft.new(1_i64, 2_i64)
+  end
+
+  def right : FlowRoot
+    FlowRight.new(3_i64, 4_i64, 5_i64)
+  end
+end
+
 original_left = FlowLeft.new(1_i64, 2_i64)
 left : FlowConstraint = original_left
 right : FlowRoot = FlowRight.new(3_i64, 4_i64, 5_i64)
@@ -54,4 +77,15 @@ LibC.exit(45) unless local_type_id(right) == 12
 LibC.exit(46) unless type_id(typeof(left)) == 11
 LibC.exit(47) unless bytes(original_left) == 24
 LibC.exit(48) unless bytes(left.as(FlowRoot)) == 16
+
+from_bare : FlowRoot = annotated_left
+from_call : FlowRoot = annotated_left()
+LibC.exit(50) unless instance_sizeof(typeof(from_bare)) == 24
+LibC.exit(51) unless instance_sizeof(typeof(from_call)) == 24
+LibC.exit(52) unless instance_sizeof(typeof(annotated_right(0_i64))) == 32
+LibC.exit(53) unless instance_sizeof(typeof(annotated_upcast())) == 16
+LibC.exit(54) unless instance_sizeof(typeof(FlowBuilder.left)) == 24
+LibC.exit(55) unless instance_sizeof(typeof(FlowBuilder.left())) == 24
+builder = FlowBuilder.new
+LibC.exit(56) unless instance_sizeof(typeof(builder.right)) == 32
 LibC.exit(0)

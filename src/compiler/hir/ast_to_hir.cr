@@ -102632,6 +102632,13 @@ module Adamas::HIR
           materialized_arguments: call_args)
         lower_function_if_needed(full_name)
         refused_before_call_force = @force_lower_depth_refused.size
+        if selected_def.try(&.return_type) && annotated_reference_body_result?(return_type)
+          source = force_lower_exact_source_binding(full_name, selected_def, selected_def, selected_arena, selected_registry_name)
+          if source && selected_source_result_pending?(full_name, selected_def, include_annotated: true, selected_source_binding: source) &&
+             force_selected_source_value_result(full_name, source, true, bare_call_observation)
+            return_type = get_function_return_type(full_name, call_args.size, selected_def)
+          end
+        end
         if return_type == TypeRef::VOID
           force_pending_call_targets_for_return_type(full_name, context: "bare_top_level")
           return_type = get_function_return_type(full_name, call_args.size, selected_def)
@@ -126099,6 +126106,9 @@ module Adamas::HIR
       if selected_def.return_type
         registered_return = get_function_return_type(target_name, args.size, selected_def)
         return nil if @generic_templates.has_key?(get_type_name_from_ref(registered_return))
+        # A non-final reference restriction can hide a more precise checked
+        # result. The ordinary path carries the selected body's replay recipe.
+        return nil if annotated_reference_body_result?(registered_return)
       end
       # Rest packing changes the physical signature. The ordinary path owns
       # deriving and binding that target from this exact source declaration.
@@ -126436,6 +126446,11 @@ module Adamas::HIR
       return false if @module.has_function_with_body?(name)
 
       function_state(name).pending?
+    end
+
+    private def annotated_reference_body_result?(carrier : TypeRef) : Bool
+      @module.get_type_descriptor(carrier).try(&.kind.class?) == true &&
+        !noreturn_type?(carrier) && !closed_reference_result_type?(carrier)
     end
 
     private def exact_type_literal_return_materialization_candidate?(
@@ -159582,7 +159597,13 @@ module Adamas::HIR
         return_type = discard_result_type
       end
       refused_before_force = @force_lower_depth_refused.size
-      if exact_source_discard_result_type.nil? && return_type == TypeRef::VOID && selected_source_result_pending?(actual_name, selected_return_def)
+      if static_source && static_source.source_def.return_type && exact_source_discard_result_type.nil? &&
+         annotated_reference_body_result?(return_type) &&
+         selected_source_result_pending?(actual_name, selected_return_def, include_annotated: true, selected_source_binding: static_source)
+        if force_selected_source_value_result(actual_name, static_source, true, static_call_observation)
+          return_type = get_function_return_type(actual_name, args.size, selected_return_def)
+        end
+      elsif exact_source_discard_result_type.nil? && return_type == TypeRef::VOID && selected_source_result_pending?(actual_name, selected_return_def)
         force_lower_function_for_return_type(actual_name, bypass_inline_yield: true, pending_call_target_context: "static_member_access_exact")
       elsif exact_source_discard_result_type.nil? &&
             (source_new_entry || !abstract_numeric_return_constraint_for_function(actual_name).nil?)

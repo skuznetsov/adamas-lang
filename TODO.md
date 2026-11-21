@@ -16,6 +16,26 @@
   reach the existing pending `CLI#run_check` result on installed Crystal
   1.22.3 (207s) and bundled Crystal 1.18.2 (218s). Neither emits S2.
 
+### Exact annotated reference results for unevaluated layout queries
+
+- [x] Let the exact selected body publish its source result when a call's
+  declared non-final class restriction is only the ABI carrier. The bare
+  identifier and static member paths use the selected Def and arena. The
+  top-level shortcut delegates to ordinary call lowering in this case.
+- Crystal 1.22.3 and the candidate agree in lazy and eager HIR on subclass
+  flow, bare and parenthesized calls, class and instance methods, explicit
+  upcasts, and an unevaluated argument that would exit if run. Both reject
+  incompatible annotated results and class objects as instance layouts.
+- The C callback bottom-result and sibling common-type controls pass. A
+  broader early result demand stopped the installed S2 attempt in
+  MacroExpander. The scoped implementation leaves ordinary demand ordering
+  with the existing call path.
+- Fresh S1 → S2 at source seal
+  `0b5a6a0b0eff3fed296a22295d309a8b90f69ce481ea9090b5ab0d94127f5b59`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (211.21s) and bundled stdlib 1.18.2
+  (207.64s). Neither run produces S2.
+
 ### String interpolation expression and delimiter ownership
 
 - [x] Parse the entire interpolation payload as an expression with assignment

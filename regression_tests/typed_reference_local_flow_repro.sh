@@ -23,6 +23,19 @@ require "./flow"
 kind : FlowRoot.class = FlowLeft
 instance_sizeof(typeof(kind))
 CR
+cat >"$work/invalid_return.cr" <<'CR'
+abstract class ResultBase
+end
+
+class ResultChild < ResultBase
+end
+
+def invalid_return : ResultBase
+  1_i32
+end
+
+instance_sizeof(typeof(invalid_return()))
+CR
 
 for mode in stock candidate; do
   if [[ "$mode" == stock ]]; then
@@ -51,5 +64,14 @@ for mode in stock candidate; do
     exit 1
   fi
 
-  echo "$mode passed typed-local reference flow and strict metaclass rejection"
+  status=0
+  "${build[@]}" "$work/invalid_return.cr" -o "$work/$mode-invalid-return" >"$work/$mode-invalid-return.log" 2>&1 || status=$?
+  if [[ "$status" != 1 || -e "$work/$mode-invalid-return" ]] ||
+     ! grep -Eq 'invalid_return.*must return.*ResultBase.*returning Int32' "$work/$mode-invalid-return.log"; then
+    cat "$work/$mode-invalid-return.log" >&2
+    echo "$mode failed to reject the incompatible annotated result" >&2
+    exit 1
+  fi
+
+  echo "$mode passed typed reference flow and strict return and metaclass rejection"
 done
