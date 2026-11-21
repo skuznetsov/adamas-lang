@@ -2849,10 +2849,12 @@ module Adamas::HIR
       # tie with Box(UInt32, Int32).new$Int32$arity2 re-targets the call to the
       # sibling once the owner is re-specialized.
       return fallback if exact.empty?
-      if separator == '#' && requested_base == "NamedTuple"
-        # Structural NamedTuple instances share the declarations registered on
-        # the bare builtin owner. A call-site instance represents only its own
-        # Def, so keep other declarations visible for this same layout.
+      if separator == '#' && (requested_base == "NamedTuple" || requested_base == "Tuple")
+        # Structural Tuple/NamedTuple instances are never monomorphized; they
+        # share the declarations registered on the bare builtin owner. A
+        # call-site instance represents only its own Def (for example a
+        # re-owned `Tuple(Int32, String)#to_s` wrapper of `Object#to_s`), so
+        # keep other declarations (`Tuple#to_s(io)`) visible for this layout.
         fallback.each do |candidate|
           next unless parse_method_name_compact(candidate).owner == requested_base
           definition = @function_defs[candidate]? || next
@@ -4317,7 +4319,7 @@ module Adamas::HIR
 
       requested_owner = requested_parts.owner
       return false if requested_owner.empty?
-      return false unless inherited_value_dispatch_needs_origin?(requested_owner)
+      return false unless value_receiver_owner?(requested_owner)
       return false unless @function_defs[resolved_name]?.try(&.same?(resolved_def)) == true &&
                           @function_def_arenas[resolved_name]?.try(&.same?(resolved_arena)) == true
       object_wrapper_source_redispatches_through_self?(resolved_name, resolved_def)
@@ -83678,6 +83680,25 @@ module Adamas::HIR
       @class_info[type_name]?.try(&.is_struct) || false
     end
 
+    # Concrete Tuple and NamedTuple instances get neither a ClassInfo nor a
+    # hierarchy entry: method materialization synthesizes their struct info
+    # from the builtin base (materialization_class_info_for_owner). Receiver
+    # re-own admission must read those same facts, or `{1, "a"}.to_s` keeps
+    # the shared `Object#to_s` body, whose `self` is Object and whose
+    # `to_s(io)` never reaches `Tuple#to_s(io)`.
+    private def value_receiver_owner?(type_name : String) : Bool
+      return true if inherited_value_dispatch_needs_origin?(type_name)
+      return false if @class_info.has_key?(type_name)
+      materialization_class_info_for_owner(type_name).try(&.is_struct) || false
+    end
+
+    private def receiver_owner_inherits_from?(owner : String, ancestor : String) : Bool
+      return true if get_ancestor_chain(owner).includes?(ancestor)
+      return false if @class_info.has_key?(owner) || @module.class_parents.has_key?(owner)
+      parent = materialization_class_info_for_owner(owner).try(&.parent_name)
+      !parent.nil? && class_inherits_from?(parent, ancestor)
+    end
+
     private def preserve_requested_value_owner_specialization?(requested_name : String, resolved_name : String) : Bool
       requested_base = strip_type_suffix(requested_name)
       resolved_base = strip_type_suffix(resolved_name)
@@ -116146,7 +116167,7 @@ module Adamas::HIR
       return false unless source_parts.separator == '#' && physical_parts.separator == '#' &&
                           source_parts.method == physical_parts.method &&
                           source_parts.owner != physical_parts.owner &&
-                          get_ancestor_chain(physical_parts.owner).includes?(source_parts.owner) &&
+                          receiver_owner_inherits_from?(physical_parts.owner, source_parts.owner) &&
                           !source.source_def.is_abstract &&
                           !registered_abstract_class_name?(physical_parts.owner) &&
                           !class_has_subclasses?(physical_parts.owner) &&
@@ -116214,7 +116235,7 @@ module Adamas::HIR
 
       return nil if source_name == target_name
       return nil unless source_parts.owner != target_parts.owner &&
-                        get_ancestor_chain(target_parts.owner).includes?(source_parts.owner)
+                        receiver_owner_inherits_from?(target_parts.owner, source_parts.owner)
 
       selected = lookup_function_def_for_call(source_name, 0, false, [] of TypeRef)
       return nil unless selected && selected[0] == source_name && selected[1].same?(source_def)
@@ -119166,6 +119187,17 @@ module Adamas::HIR
       preserve_runtime_reference_wrapper_owner =
         materialize_requested_instance_wrapper &&
           preserve_requested_runtime_reference_wrapper_owner?(name, resolved_target_name, resolved_func_def)
+      # The value half of that re-own: a self-redispatching Object wrapper
+      # admitted onto a concrete value receiver. A Tuple/NamedTuple instance
+      # has no ClassInfo, so the value-owner specialization rule below does
+      # not see it as a value type and would lower the body with `self` typed
+      # as Object.
+      preserve_value_self_wrapper_owner =
+        materialize_requested_instance_wrapper &&
+          value_self_redispatch_wrapper_source?(
+            name, resolved_target_name, resolved_func_def,
+            arena || resolve_arena_for_def(resolved_func_def, @arena),
+          )
       # Inherited instance bodies that expand `@type` need a per-receiver body,
       # while method and constant lookup must retain the source definition's
       # lexical namespace (`namespace_override` below). This mirrors inline
@@ -119181,6 +119213,7 @@ module Adamas::HIR
         materialize_requested_instance_wrapper &&
           (preserve_requested_value_owner_specialization?(name, resolved_target_name) ||
            preserve_runtime_reference_wrapper_owner ||
+           preserve_value_self_wrapper_owner ||
            preserve_macro_type_wrapper_owner ||
            !included_forall_body_demand.nil?)
 
@@ -130791,7 +130824,11 @@ module Adamas::HIR
         mangled_method_name,
         "[CALL_TRACE] stage=before_lower_function method=#{method_name} mangled=#{mangled_method_name} primary=#{primary_mangled_name} return=#{return_type.id}",
       )
-      if receiver_id && args.empty? && (method_name == "inspect" || method_name == "to_s")
+      # An admitted re-owned Object wrapper (`Tuple(Int32, String)#to_s`) is
+      # itself the zero-arg overload; sending it back to `Object#to_s` would
+      # lower the body with `self` typed as Object.
+      if receiver_id && args.empty? && (method_name == "inspect" || method_name == "to_s") &&
+         mangled_method_name != selected_reference_wrapper_target
         base = base_method_name
         if has_function_base?(base)
           has_zero_arg = function_def_overloads(base).any? do |name|
@@ -149863,7 +149900,17 @@ module Adamas::HIR
       source = lookup_function_def_for_call(name, 0, false, [] of TypeRef)
       return name unless source
       receiver_name = "#{receiver_owner}##{method}"
-      return name unless preserve_requested_runtime_reference_wrapper_owner?(receiver_name, source[0], source[1])
+      unless preserve_requested_runtime_reference_wrapper_owner?(receiver_name, source[0], source[1])
+        # The value half, as in the parenless member access: a concrete value
+        # receiver (a Tuple/NamedTuple instance included) re-owns the
+        # self-redispatching Object wrapper, so `"#{t}"` and `t.to_s` call the
+        # same body.
+        return name unless parts.suffix.nil?
+        source_arena = @function_def_arenas[source[0]]? || return name
+        return name unless preserve_requested_value_self_redispatch_wrapper_owner?(
+                             receiver_name, source[0], source[1], source_arena, receiver_type,
+                           )
+      end
       if suffix = parts.suffix
         receiver_name = "#{receiver_name}$#{suffix}"
       end
