@@ -29611,6 +29611,27 @@ changes. No stdlib edits.
   `61f540b39716effba3b892b11e5404dc6f50378222b9db62da1aebe2b7eafec8`
   reaches the existing pending `CLI#run_check` result on installed stdlib
   1.22.3 (222.52s) and bundled stdlib 1.18.2 (223.45s). Neither run produces S2.
-- [ ] Carry the embedded layout through fixed arrays of zero-sized elements
-  and through Tuple and NamedTuple slots. A differential layout probe still
-  reports excess array and tuple widths with the nominal struct fix.
+- [ ] Carry the embedded layout through Tuple and NamedTuple slots. A
+  differential layout probe still reports excess tuple widths with the
+  nominal struct fix.
+
+### Positive-length fixed arrays with zero-byte elements (2026-11-21)
+
+- [x] Publish the exact zero-byte layout and element alignment for
+  positive-length StaticArrays of empty nominal structs, Nil, and nested
+  empty arrays. MIR consumes the HIR layout in field and typed pointer
+  operations. Access still evaluates the operands.
+- Crystal 1.22.3 and fresh S1 agree on sizes, adjacent field locations,
+  pointer stride, and constructor side effects. The regression exercises
+  cold generic element layouts and nonzero array controls.
+- Fresh S1 → S2 at source seal
+  `324a46f669411b81ec7d50e0b24c80c6e3133405c2780198ed3cdf0167bd132d`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (206.02s) and bundled stdlib 1.18.2 (209.63s). Neither run produces S2.
+- [ ] Check standard-library StaticArray construction independently. The
+  parent and candidate both reject a zero-byte struct literal at the
+  `Pointer(Pointer(Void))#[]=` binding, before the field layout can be tested.
+- [ ] Preserve receiver and index evaluation order for indexed assignment.
+  With a nonzero StaticArray, Crystal evaluates receiver, index, then RHS
+  (`CDE`), while the parent reports `DCE`. The same ordering gap is visible
+  with zero-byte elements. HIR lowers the RHS before evaluating the target.

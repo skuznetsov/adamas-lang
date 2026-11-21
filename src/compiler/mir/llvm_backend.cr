@@ -7359,7 +7359,7 @@ module Adamas::MIR
         if type.name.starts_with?("StaticArray(")
           # Prefer authoritative MIR size if available.
           total_bytes = type.size
-          if total_bytes == 0
+          if total_bytes == 0 && !type.zero_sized_value_layout
             if m = type.name.match(/StaticArray\((.+),\s*(\d+)\)/)
               elem_name = m[1].strip
               array_count = m[2].to_u64
@@ -7368,7 +7368,7 @@ module Adamas::MIR
               total_bytes = elem_size * array_count
             end
           end
-          total_bytes = pointer_word_bytes_u64 if total_bytes == 0
+          total_bytes = pointer_word_bytes_u64 if total_bytes == 0 && !type.zero_sized_value_layout
           emit_raw "%#{name} = type { [#{total_bytes} x i8] }\n"
         elsif type.kind.reference?
           emit_raw "%#{name} = type { ptr }\n"  # just vtable
@@ -15182,7 +15182,7 @@ module Adamas::MIR
     private def stack_alloc_storage_type(type_ref : TypeRef, size_hint : UInt64 = 0_u64) : String
       if mir_type = @module.type_registry.get(type_ref)
         if (mir_type.kind.struct? || mir_type.name.starts_with?("StaticArray(")) &&
-           (mir_type.size > 0 || mir_type.zero_sized_struct_layout)
+           (mir_type.size > 0 || mir_type.zero_sized_value_layout)
           # V2 accesses value storage with byte-level GEPs. Use raw storage so a
           # stack alloca does not depend on a named LLVM typedef being present in
           # the initial type-definition sweep.
@@ -18152,7 +18152,7 @@ module Adamas::MIR
         # uninitialized StaticArray(T, N) — emit stack alloca.
         # Parse element type and count from name, look up element size from registry.
         total_bytes = sa_type.size
-        if total_bytes == 0
+        if total_bytes == 0 && !sa_type.zero_sized_value_layout
           if m = sa_type.name.match(/StaticArray\((.+),\s*(\d+)\)/)
             elem_name = m[1].strip
             array_count = m[2].to_u64
@@ -18161,8 +18161,9 @@ module Adamas::MIR
             total_bytes = elem_size * array_count
           end
         end
-        total_bytes = pointer_word_bytes_u64 if total_bytes == 0 # safety fallback
-        emit "#{name} = alloca [#{total_bytes} x i8], align 8"
+        total_bytes = pointer_word_bytes_u64 if total_bytes == 0 && !sa_type.zero_sized_value_layout
+        alignment = sa_type.zero_sized_value_layout ? sa_type.alignment : 8_u32
+        emit "#{name} = alloca [#{total_bytes} x i8], align #{alignment}"
         # Override constant_values so call sites use the alloca ptr, not "null"
         @constant_values[inst.id] = name
         @value_types[inst.id] = TypeRef::POINTER

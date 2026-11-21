@@ -261,7 +261,7 @@ module Adamas::MIR
     property is_lib_struct : Bool = false
 
     # HIR publishes this only for complete, zero-byte struct layouts.
-    property zero_sized_struct_layout : Bool = false
+    property zero_sized_value_layout : Bool = false
 
     # Exact integer representation declared by an enum. The enum keeps its
     # nominal TypeKind::Enum identity, while size/alignment and integer

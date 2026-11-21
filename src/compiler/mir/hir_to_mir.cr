@@ -3829,7 +3829,7 @@ module Adamas
           # matches for legacy lookups; that is unsafe when two namespaces
           # define the same short struct name.
           mir_type.is_lib_struct = is_lib_struct
-          mir_type.zero_sized_struct_layout = info.zero_sized_struct_layout?
+          mir_type.zero_sized_value_layout = info.zero_sized_struct_layout?
 
           # Add fields (ivars)
           info.ivars.each do |ivar|
@@ -3991,6 +3991,24 @@ module Adamas
           end
         else
           nil
+        end
+      end
+
+      def register_zero_sized_static_arrays(layouts : ::Hash(HIR::TypeRef, UInt32)) : Nil
+        layouts.each do |hir_ref, alignment|
+          mir_ref = convert_type(hir_ref)
+          name = hir_type_name(hir_ref)
+          mir_type = @mir_module.type_registry.get(mir_ref)
+          if mir_type
+            mir_type.kind = TypeKind::Struct
+            mir_type.size = 0_u64
+            mir_type.alignment = alignment
+          else
+            mir_type = @mir_module.type_registry.create_type_with_id(
+              mir_ref.id, TypeKind::Struct, name, 0_u64, alignment
+            )
+          end
+          mir_type.zero_sized_value_layout = true
         end
       end
 
@@ -4521,6 +4539,9 @@ module Adamas
 
       private def static_array_storage_size_for_hir_type(type_ref : HIR::TypeRef) : UInt64?
         mir_ref = convert_type(type_ref)
+        if mir_type = @mir_module.type_registry.get(mir_ref)
+          return mir_type.size if mir_type.zero_sized_value_layout
+        end
         if @wide_scalar_tuple_static_arrays.includes?(mir_ref)
           mir_type = @mir_module.type_registry.get(mir_ref) ||
                      raise "wide scalar-tuple StaticArray has no MIR type: #{hir_type_name(type_ref)}"
@@ -5607,8 +5628,8 @@ module Adamas
         # Fix StaticArray size: if type is StaticArray but size is 0, compute from name
         # using container storage ABI (non-inline elements occupy pointer-sized slots).
         # Shared with the FieldSet memcopy path via static_array_storage_size_from_name.
-        empty_struct = @mir_module.type_registry.get(mir_type_ref).try(&.zero_sized_struct_layout)
-        if empty_static_array || empty_struct
+        empty_value = @mir_module.type_registry.get(mir_type_ref).try(&.zero_sized_value_layout)
+        if empty_static_array || empty_value
           # An empty inline value can still have its address taken.
           alloc_size = 0_u64
         elsif alloc_size == 0
@@ -5617,7 +5638,7 @@ module Adamas
         end
 
         # Create allocation with proper size
-        if empty_struct || @wide_scalar_tuple_static_arrays.includes?(mir_type_ref)
+        if empty_value || @wide_scalar_tuple_static_arrays.includes?(mir_type_ref)
           alloc_align = @mir_module.type_registry.get(mir_type_ref).not_nil!.alignment
           ptr = builder.alloc(strategy, mir_type_ref, alloc_size, alloc_align)
         else
@@ -5731,6 +5752,7 @@ module Adamas
                               (field = fields[idx]?) &&
                               (field_hir_type = hir_types[idx]?) &&
                               (field_hir_type == HIR::TypeRef::NIL ||
+                               hir_zero_sized_value_layout?(field_hir_type) ||
                                field_store_uses_inline_memcopy?(field_hir_type, mir_type_ref) ||
                                inline_small_scalar_tuple_class_field?(
                                  field_hir_type, mir_type_ref, field.name, field.offset.to_i32))
@@ -6326,7 +6348,8 @@ module Adamas
           return builder.load(field_ptr, convert_type(field_hir_type))
         end
 
-        if hir_zero_sized_struct_layout?(field_hir_type)
+        if hir_zero_sized_value_layout?(field_hir_type)
+          return builder.load(field_ptr, convert_type(field_hir_type)) if field_receiver_is_tuple?(field.object)
           return field_ptr
         end
 
@@ -6535,7 +6558,7 @@ module Adamas
         if field_hir_type == HIR::TypeRef::NIL
           return value
         end
-        if hir_zero_sized_struct_layout?(field_hir_type)
+        if hir_zero_sized_value_layout?(field_hir_type)
           receiver_is_tuple = obj_mir_type.try { |type| @mir_module.type_registry.get(type).try(&.kind.tuple?) }
           return value unless receiver_is_tuple
         end
@@ -6973,9 +6996,9 @@ module Adamas
         desc.type_params.first?
       end
 
-      private def hir_zero_sized_struct_layout?(type : HIR::TypeRef?) : Bool
+      private def hir_zero_sized_value_layout?(type : HIR::TypeRef?) : Bool
         return false unless type
-        @mir_module.type_registry.get(convert_type(type)).try(&.zero_sized_struct_layout) || false
+        @mir_module.type_registry.get(convert_type(type)).try(&.zero_sized_value_layout) || false
       end
 
       private def hir_zero_length_static_array?(type : HIR::TypeRef?) : Bool
@@ -7027,7 +7050,8 @@ module Adamas
         # The backend returns a detached value copy for this exact route and
         # allocates it through __adamas_malloc64. Keep that synthesized GC demand
         # visible to the CLI's post-MIR --no-gc guard.
-        if obj_hir_type = @hir_value_types[idx.object]?
+        obj_hir_type = @hir_value_types[idx.object]?
+        if obj_hir_type
           if hir_type_is_static_array?(obj_hir_type) && pointer_element_is_lib_struct?(idx.type)
             @mir_module.uses_static_array_lib_struct_value_copy = true
           end
@@ -7042,11 +7066,16 @@ module Adamas
           element_type = MIR::TypeRef::INT32
         end
 
+        # An indexed zero-byte value is represented by the element address.
+        if obj_hir_type && hir_type_is_static_array?(obj_hir_type) && hir_zero_sized_value_layout?(obj_hir_type)
+          return obj_ptr
+        end
+
         # Preserve the container type so LLVM can recover the real storage
         # element. HIR values for structs are often typed as opaque Pointer, but
         # Array(T) buffers still store T inline.
         container_type : MIR::TypeRef? = nil
-        if obj_hir_type = @hir_value_types[idx.object]?
+        if obj_hir_type
           if hir_type_is_array_container?(obj_hir_type) || hir_type_is_slice_container?(obj_hir_type)
             container_type = convert_type(obj_hir_type)
           elsif hir_type_is_tuple_container?(obj_hir_type)
@@ -7071,6 +7100,11 @@ module Adamas
         index = get_value(idx.index)
         value = get_value(idx.value)
 
+        obj_hir_type = @hir_value_types[idx.object]?
+        if obj_hir_type && hir_type_is_static_array?(obj_hir_type) && hir_zero_sized_value_layout?(obj_hir_type)
+          return value
+        end
+
         # Get element type - use type from HIR IndexSet.type or default to INT32
         element_type = convert_type(idx.type)
         if element_type == MIR::TypeRef::NIL
@@ -7084,7 +7118,7 @@ module Adamas
         # element. HIR values for structs are often typed as opaque Pointer, but
         # Array(T) buffers still store T inline.
         container_type : MIR::TypeRef? = nil
-        if obj_hir_type = @hir_value_types[idx.object]?
+        if obj_hir_type
           if hir_type_is_array_container?(obj_hir_type) || hir_type_is_slice_container?(obj_hir_type)
             container_type = convert_type(obj_hir_type)
           end
@@ -12071,7 +12105,7 @@ module Adamas
         pointer_type = @hir_value_types[load.pointer]?
         pointee = pointer_element_hir_type(pointer_type)
 
-        if pointee == HIR::TypeRef::NIL || hir_zero_length_static_array?(pointee) || hir_zero_sized_struct_layout?(pointee)
+        if pointee == HIR::TypeRef::NIL || hir_zero_length_static_array?(pointee) || hir_zero_sized_value_layout?(pointee)
           # The HIR instructions producing pointer/index already ran. Resolve
           # their values before suppressing the zero-byte memory operation.
           load.index.try { |idx| get_value(idx) }
@@ -12139,7 +12173,7 @@ module Adamas
 
         # Preserve the expression result without storing through a possibly
         # one-past pointer to a zero-byte value.
-        if pointee == HIR::TypeRef::NIL || hir_zero_length_static_array?(pointee) || hir_zero_sized_struct_layout?(pointee)
+        if pointee == HIR::TypeRef::NIL || hir_zero_length_static_array?(pointee) || hir_zero_sized_value_layout?(pointee)
           store.index.try { |idx| get_value(idx) }
           return val
         end
@@ -12227,7 +12261,7 @@ module Adamas
 
         ptr = get_value(add.pointer)
         offset = get_value(add.offset)
-        return ptr if hir_zero_length_static_array?(add.element_type) || hir_zero_sized_struct_layout?(add.element_type)
+        return ptr if hir_zero_length_static_array?(add.element_type) || hir_zero_sized_value_layout?(add.element_type)
 
         elem_type = convert_type(add.element_type)
         elem_size = add.element_byte_size

@@ -3255,6 +3255,7 @@ module Adamas
         mir_lowering.register_container_types(hir_module.types)
         bootstrap_trace_puts "[MIR_SETUP] register_container_types done" if mir_setup_trace
         bootstrap_trace_puts "[MIR_SETUP] register_tuple_types types=#{hir_module.types.size}" if mir_setup_trace
+        mir_lowering.register_zero_sized_static_arrays(hir_converter.zero_sized_static_array_alignments)
         mir_lowering.register_tuple_types(hir_module.types)
         bootstrap_trace_puts "[MIR_SETUP] register_tuple_types done" if mir_setup_trace
         log_generated_stage_memory_phase(

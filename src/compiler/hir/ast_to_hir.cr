@@ -68380,12 +68380,42 @@ module Adamas::HIR
       end
     end
 
+    # Publish fixed arrays with elements but no payload to the MIR registry.
+    # Layout is derived from the final HIR descriptors and nominal layouts.
+    def zero_sized_static_array_alignments : Hash(TypeRef, UInt32)
+      layouts = {} of TypeRef => UInt32
+      @module.types.each_with_index do |descriptor, index|
+        next unless descriptor.kind.array?
+        count = Adamas::LayoutContract.static_array_count(descriptor.name)
+        next unless count && count > 0 && count <= Int32::MAX.to_u64
+        next unless element = descriptor.type_params.first?
+        if alignment = zero_sized_array_element_alignment(element, false)
+          layouts[TypeRef.new(TypeRef::FIRST_USER_TYPE + index.to_u32)] = alignment.to_u32
+        end
+      end
+      layouts
+    end
+
+    private def zero_sized_array_element_alignment(type : TypeRef, c_context : Bool) : Int32?
+      return 1 if type == TypeRef::NIL
+      descriptor = @module.get_type_descriptor(type) || return
+      if count = Adamas::LayoutContract.static_array_count(descriptor.name)
+        element = static_array_layout_element_type(descriptor.name, descriptor)
+        return embedded_layout_alignment(element, c_context, Set(TypeRef).new) if count.zero?
+        return zero_sized_array_element_alignment(element, c_context)
+      end
+      info = @class_info_by_type_id[type.id]? || @class_info[descriptor.name]?
+      info.struct_alignment if info && info.zero_sized_struct_layout?
+    end
+
     # Compute byte size of StaticArray(T, N) from its type name
     private def compute_static_array_byte_size(type : TypeRef, type_name : String, c_context : Bool = false) : Int32?
       count = Adamas::LayoutContract.static_array_count(type_name)
       return nil unless count && count <= Int32::MAX.to_u64
       return 0 if count.zero?
       elem_type_ref = static_array_layout_element_type(type_name, @module.get_type_descriptor(type))
+      return 0 if zero_sized_array_element_alignment(elem_type_ref, c_context)
+
       # Primitive tuples in the array use their container stride. The field
       # carrier rule would widen a small tuple to the size of a pointer.
       elem_size = if !c_context && hir_primitive_tuple_type?(elem_type_ref)
@@ -68469,6 +68499,9 @@ module Adamas::HIR
       # Even with no element bytes, LLVM arrays retain the embedded element's
       # alignment. The element's value carrier cannot determine this geometry.
       return embedded_layout_alignment(elem_type_ref, c_context, Set(TypeRef).new) if count.zero?
+      if zero_align = zero_sized_array_element_alignment(elem_type_ref, c_context)
+        return zero_align
+      end
 
       unless c_context
         if hir_primitive_tuple_type?(elem_type_ref)
