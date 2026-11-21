@@ -29381,3 +29381,26 @@ changes. No stdlib edits.
   stops at the existing pending `CLI#run_check` result on installed stdlib
   1.22.3 (203.35s) and bundled stdlib 1.18.2
   (214.93s). Neither run produces S2.
+
+### Source actual types during generic constructor inference (2026-11-21)
+
+- [x] Use the inferred result of the actual expression to bind a generic
+  constructor formal. A nested constructor selecting an included alias
+  previously supplied the receiver's written name to the outer constructor.
+  Single-formal, named and positional inference now use the same source
+  argument query. This removes the dedicated Atomic shortcuts.
+- Crystal 1.22.3 and fresh S1 agree in lazy and eager HIR for positional and
+  named calls, mixed generic formals, and rejection of an unrelated alias
+  with the same short name. The parent fails the valid case with
+  `expected DescriptorWord handle, got Handle`.
+- With the installed stdlib, a closed IO::FileDescriptor reaches the
+  existing IO::ARGF virtual target error after passing its Atomic
+  specialization.
+- The qualified generic field regression passes. The adjacent constructor
+  restriction suite reaches the same IO::ARGF error on the parent and
+  candidate.
+- Fresh S1 → S2 at source seal
+  `c92adf045968055c80d83cd1020ba349530e175dbe28ad96a2b9bda94f855900`
+  stops at the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (205.51s) and bundled stdlib 1.18.2 (209.73s). Neither run
+  produces S2.

@@ -33808,7 +33808,7 @@ module Adamas::HIR
                 end
               end
               if template = @generic_templates[type_str]?
-                unless type_str == "Array" || type_str == "Atomic" || type_str == "Slice" || type_str == "Pointer::Appender"
+                unless type_str == "Array" || type_str == "Slice" || type_str == "Pointer::Appender"
                   if inferred = infer_constructor_restriction_type_args(template, expr_node.args, expr_node.named_args, nil, self_type_name)
                     return nil if inferred.empty?
                     return type_ref_for_name("#{type_str}(#{inferred.join(", ")})")
@@ -86788,14 +86788,6 @@ module Adamas::HIR
         return infer_array_constructor_type_arg(args, block)
       end
 
-      # For Atomic.new(value), infer from the value type.
-      if class_name == "Atomic" && args && args.size >= 1
-        arg_node = @arena[args[0]]
-        if inferred = infer_type_name_from_node(arg_node)
-          return inferred
-        end
-      end
-
       # For Pointer::Appender.new(pointer), infer element type from Pointer(T).
       if class_name == "Pointer::Appender" && args && args.size >= 1
         arg_id = args[0]
@@ -86912,47 +86904,17 @@ module Adamas::HIR
         end
       end
 
-      # Generic fallback (single type param) from positional or named args.
-      if template = @generic_templates[class_name]?
-        if template.type_params.size == 1
-          if args && !args.empty?
-            arg_id = args[0]
-            arg_node = @arena[arg_id]
-            if inferred = infer_type_name_from_node(arg_node)
-              return inferred
-            end
-            if inferred_ref = infer_type_from_expr(arg_id, @current_class)
-              inferred_name = get_type_name_from_ref(inferred_ref)
-              return inferred_name unless inferred_name.empty? || inferred_name == "Void" || inferred_name == "Unknown"
-            end
-          end
-          if named_args && !named_args.empty?
-            preferred = named_args.find { |named| (safe_slice_to_string(named.name) || "") == "value" }
-            selected = preferred || named_args.first?
-            if selected
-              arg_id = selected.value
-              arg_node = @arena[arg_id]
-              if inferred = infer_type_name_from_node(arg_node)
-                return inferred
-              end
-              if inferred_ref = infer_type_from_expr(arg_id, @current_class)
-                inferred_name = get_type_name_from_ref(inferred_ref)
-                return inferred_name unless inferred_name.empty? || inferred_name == "Void" || inferred_name == "Unknown"
-              end
-            end
-          end
+      # A fallback can use the actual's inferred result, but an unresolved
+      # call cannot bind a formal from the spelling of its receiver.
+      if @generic_templates[class_name]?.try(&.type_params.size) == 1
+        if argument = args.try(&.first?)
+          return constructor_inference_arg_name(argument, ctx)
         end
-      end
-
-      # For Atomic.new(value), infer from the value's type.
-      if class_name == "Atomic" && args && args.size >= 1
-        if inferred_ref = infer_type_from_expr(args[0], @current_class)
-          inferred_name = get_type_name_from_ref(inferred_ref)
-          return inferred_name unless inferred_name.empty? || inferred_name == "Void" || inferred_name == "Unknown"
-        end
-        value_node = @arena[args[0]]
-        if inferred_name = infer_type_name_from_node(value_node)
-          return inferred_name
+        if named_args
+          preferred = named_args.find { |named| (safe_slice_to_string(named.name) || "") == "value" }
+          if argument = preferred || named_args.first?
+            return constructor_inference_arg_name(argument.value, ctx)
+          end
         end
       end
 
@@ -87063,20 +87025,8 @@ module Adamas::HIR
 
       inferred = Array(String).new(num_params)
       num_params.times do |i|
-        arg_id = args[i]
-        arg_node = @arena[arg_id]
-        if type_name = infer_type_name_from_node(arg_node)
-          inferred << type_name
-        elsif type_ref = infer_type_from_expr(arg_id, @current_class)
-          ref_name = get_type_name_from_ref(type_ref)
-          if !ref_name.empty? && ref_name != "Void" && ref_name != "Unknown"
-            inferred << ref_name
-          else
-            return nil
-          end
-        else
-          return nil
-        end
+        name = constructor_inference_arg_name(args[i], ctx) || return nil
+        inferred << name
       end
       inferred
     end
