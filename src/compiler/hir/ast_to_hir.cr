@@ -154571,7 +154571,9 @@ module Adamas::HIR
           end
 
           # Emit a call to [] for range slicing with proper return type inference.
+          range_args = [range_id]
           arg_types = [range_type]
+          argument_facts = index_callsite_argument_facts(ctx, range_args, arg_types)
           refused_before_force = @force_lower_depth_refused.size
           method_name = resolve_method_call(ctx, object_id, "[]", arg_types, false)
           # Ensure the target function is lowered (IndexNode bypasses lower_call).
@@ -154592,9 +154594,9 @@ module Adamas::HIR
           if env_has?("DEBUG_RANGE_INDEX")
             STDERR.puts "[RANGE_INDEX] class=#{class_name} base=#{base_method_name} mangled=#{primary_mangled_name}"
           end
-          remember_callsite_arg_types(primary_mangled_name, arg_types)
+          remember_callsite_arg_types(primary_mangled_name, arg_types, source_argument_facts: argument_facts)
           if method_name != primary_mangled_name
-            remember_callsite_arg_types(method_name, arg_types)
+            remember_callsite_arg_types(method_name, arg_types, source_argument_facts: argument_facts)
           end
           callsite_label = nil
           if DebugHooks::ENABLED
@@ -154645,9 +154647,9 @@ module Adamas::HIR
           end
           call_virtual = instance_call_virtual?(ctx, object_id, call_target_name)
           if call_virtual
-            ensure_index_union_virtual_targets_lowered(ctx, object_id, [range_type], "[]")
+            ensure_index_union_virtual_targets_lowered(ctx, object_id, arg_types, "[]", argument_facts)
           end
-          call = Call.with_receiver_virtual(ctx.next_id, return_type, object_id, call_target_name, [range_id], call_virtual)
+          call = Call.with_receiver_virtual(ctx.next_id, return_type, object_id, call_target_name, range_args, call_virtual)
           ctx.emit(call)
           ctx.register_type(call.id, return_type)
           return call.id
@@ -154909,7 +154911,8 @@ module Adamas::HIR
           end
           call_virtual = instance_call_virtual?(ctx, object_id, method_name)
           if call_virtual
-            ensure_index_union_virtual_targets_lowered(ctx, object_id, arg_types, "[]")
+            argument_facts = index_callsite_argument_facts(ctx, index_ids, arg_types, has_index_splat)
+            ensure_index_union_virtual_targets_lowered(ctx, object_id, arg_types, "[]", argument_facts)
           end
           call = Call.with_receiver_virtual(ctx.next_id, return_type, object_id, method_name, index_ids, call_virtual)
           ctx.emit(call)
@@ -155013,12 +155016,7 @@ module Adamas::HIR
         class_name = normalize_method_owner_name(class_name)
         base_method_name = class_name.empty? ? "[]" : "#{class_name}#[]"
         primary_mangled_name = mangle_function_name(base_method_name, arg_types)
-        argument_facts = call_resolution_source_argument_facts(ctx, index_ids, arg_types, has_index_splat)
-        # The instance index resolver has already selected from the ABI types.
-        # Preserve only source facts consistent with that resolved call.
-        if argument_facts && argument_facts.each_with_index.any? { |fact, index| !fact || fact.type_ref != arg_types[index] || fact.type_literal }
-          argument_facts = nil
-        end
+        argument_facts = index_callsite_argument_facts(ctx, index_ids, arg_types, has_index_splat)
         primary_callsite = remember_callsite_arg_types(primary_mangled_name, arg_types, source_argument_facts: argument_facts)
         resolved_callsite = if method_name != primary_mangled_name
                               remember_callsite_arg_types(method_name, arg_types, source_argument_facts: argument_facts)
@@ -155054,6 +155052,7 @@ module Adamas::HIR
              (has_function_base?(int32_base) && resolve_untyped_overload(int32_base, 1, false) == int32_mangled)
             call_target_name = int32_mangled
             arg_types = int32_args
+            argument_facts = nil
             index_callsite = nil
             remember_callsite_arg_types(int32_mangled, int32_args)
             lower_function_if_needed(int32_mangled)
@@ -155108,7 +155107,7 @@ module Adamas::HIR
           return_type = TypeRef::POINTER
         end
         if call_virtual
-          ensure_index_union_virtual_targets_lowered(ctx, object_id, arg_types, "[]")
+          ensure_index_union_virtual_targets_lowered(ctx, object_id, arg_types, "[]", argument_facts)
         end
         call = Call.with_receiver_virtual(ctx.next_id, return_type, object_id, call_target_name, index_ids, call_virtual)
         ctx.emit(call)
@@ -155166,11 +155165,28 @@ module Adamas::HIR
       call_virtual
     end
 
+    private def index_callsite_argument_facts(
+      ctx : LoweringContext,
+      args : Array(ValueId),
+      arg_types : Array(TypeRef),
+      has_splat : Bool = false,
+    ) : Array(SourceCallArgument?)?
+      facts = call_resolution_source_argument_facts(ctx, args, arg_types, has_splat) || return nil
+      # Index targets on this path are selected by ABI. Retain the source
+      # evidence only when it proves the same positional instance arguments.
+      return nil if facts.each_with_index.any? do |fact, index|
+        !fact || fact.type_ref != arg_types[index] || fact.type_literal ||
+          fact.value_facts.try { |alternatives| alternatives.any? { |(_, literal)| literal } }
+      end
+      facts
+    end
+
     private def ensure_index_union_virtual_targets_lowered(
       ctx : LoweringContext,
       receiver_id : ValueId,
       arg_types : Array(TypeRef),
       method_name : String,
+      argument_facts : Array(SourceCallArgument?)?,
     ) : Nil
       recv_desc = @module.get_type_descriptor(ctx.type_of(receiver_id))
       return unless recv_desc && recv_desc.kind == TypeKind::Union
@@ -155191,7 +155207,7 @@ module Adamas::HIR
               arg_sig = arg_types.map { |t| type_name_for_mangling(t) }.join(",")
               STDERR.puts "[INDEX_VDISPATCH] recv=#{recv_desc.name} owner=#{owner} base=#{base_name} resolved=#{resolved_name} args=#{arg_sig}"
             end
-            remember_callsite_arg_types(resolved_name, arg_types)
+            remember_callsite_arg_types(resolved_name, arg_types, source_argument_facts: argument_facts)
             lower_function_if_needed(resolved_name)
             resolved_base = strip_type_suffix(resolved_name)
             lower_function_if_needed(resolved_base) unless resolved_name == resolved_base
@@ -155201,7 +155217,7 @@ module Adamas::HIR
               arg_sig = arg_types.map { |t| type_name_for_mangling(t) }.join(",")
               STDERR.puts "[INDEX_VDISPATCH] recv=#{recv_desc.name} owner=#{owner} base=#{base_name} resolved=#{candidate} args=#{arg_sig} (fallback)"
             end
-            remember_callsite_arg_types(candidate, arg_types)
+            remember_callsite_arg_types(candidate, arg_types, source_argument_facts: argument_facts)
             lower_function_if_needed(candidate)
             lower_function_if_needed(base_name) unless candidate == base_name
           end

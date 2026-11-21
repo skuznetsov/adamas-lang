@@ -29561,3 +29561,18 @@ changes. No stdlib edits.
   1.22.3 (208.85s) and bundled stdlib 1.18.2 (220.96s). Neither run
   produces S2. The stdlib file-info probe reaches the same compile timeout
   with both producers.
+
+### Source argument evidence for virtual index replay (2026-11-21)
+
+- [x] Keep the source type and value kind of each checked ordinary index
+  argument when recording a replay recipe for a receiver variant.
+  Virtual dispatch previously recorded only the ABI types, so the exact
+  `AstArena#[]` replay could not reconcile the recipe with its source call.
+- The frozen parent loses the instance argument kind. All 48 focused HIR
+  examples pass on the candidate, including rejection of a type object
+  with the same ABI as a recorded instance.
+- Fresh S1 → S2 at source seal
+  `f2516e30ab74b7897e854f011139c0fb542e9e7a205f67a66721997b5d7cdf5d`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (201.67s) and bundled stdlib 1.18.2 (205.61s). Neither run
+  produces S2.
