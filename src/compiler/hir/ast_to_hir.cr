@@ -2332,6 +2332,7 @@ module Adamas::HIR
       property binding : ForceLowerReplayCallsite?
       property source : ForceLowerExactSourceBinding?
       property active_body : ForceLowerActiveBody?
+      property retry_work_handoff : ForceLowerRetryWorkHandoff?
       property normal_exit_body : Function?
       property pending_normal_exit_calls : Array(ForceLowerProvisionalCall)?
       property provisional_calls : Array(ForceLowerProvisionalCall)?
@@ -117664,6 +117665,12 @@ module Adamas::HIR
       # those obligations before rebuilding its caller, without nesting retry
       # drivers on the native stack.
       handoff = ForceLowerRetryWorkHandoff.new
+      owner = active_force_lower_retry_parent(request)
+      inherited_work = owner.try(&.retry_work_handoff)
+      if owner && inherited_work
+        owner.retry_work_handoff = nil
+        merge_force_lower_retry_work_handoffs!(handoff, inherited_work)
+      end
       if request.is_a?(ForceLowerSuspendedRequest) && force_lower_retry_source_current?(request)
         if existing = force_lower_retry_handoff_for_pending(request.pending)
           merge_force_lower_retry_work_handoffs!(handoff, existing)
@@ -117746,11 +117753,22 @@ module Adamas::HIR
           if advanced
             progress = true
             handoff.attempts.clear
+            restore_force_lower_retry_work_from_handoff(handoff) if inherited_work
           end
         end
         if !@force_lower_retry_work.empty? && request.is_a?(ForceLowerSuspendedRequest) &&
            force_lower_retry_source_current?(request)
           preserve_force_lower_retry_work_for_pending(request.pending, handoff)
+        end
+        settled = force_lower_retry_source_current?(request) &&
+                  settled_force_lower_demand?(name, force_lower_retry_requires_result?(request))
+        if settled && owner && !handoff.pending_requests.empty? &&
+           active_force_lower_retry_parent(request).same?(owner)
+          # This suspension is consumed. Move its unfinished work to the
+          # physical parent generation that can still issue another retry.
+          continuation = ForceLowerRetryWorkHandoff.new
+          merge_force_lower_retry_work_handoffs!(continuation, handoff)
+          owner.retry_work_handoff = continuation
         end
       rescue pending : ExactResultPending
         # A queued sibling may run under this driver's native parent. Its
@@ -117771,8 +117789,21 @@ module Adamas::HIR
         @force_lower_discharged_edges.clear
         @force_lower_result_suspensions.clear
       end
-      progress && force_lower_retry_source_current?(request) &&
-        settled_force_lower_demand?(name, force_lower_retry_requires_result?(request))
+      progress && settled
+    end
+
+    private def active_force_lower_retry_parent(request : ForceLowerWorkRequest) : ForceLowerReplayCapture?
+      return unless request.is_a?(ForceLowerSuspendedRequest)
+      child = request.pending.consumer_capture
+      return unless child && child.name == request.name &&
+                    same_force_lower_replay_callsite?(child.binding, request.replay_callsite) &&
+                    force_lower_retry_source_current?(request)
+
+      parent = child.parent
+      return unless parent && @force_lower_current_replay_capture.same?(parent) &&
+                    @force_lower_active_replay_captures[parent.name]?.same?(parent) &&
+                    (binding = parent.binding) && force_lower_replay_callsite_current?(parent.name, binding)
+      parent
     end
 
     # A replay can use its first producer's checked result and suspend

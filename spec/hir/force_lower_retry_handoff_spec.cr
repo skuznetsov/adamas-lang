@@ -170,6 +170,96 @@ class Adamas::HIR::AstToHir
     settled_force_lower_demand?(body, false).should be_true
   end
 
+  # A settled root may leave an exact sibling retry in its handoff. The next
+  # child drive can consume it only while it resumes under the same active
+  # native parent capture. This exercises the boundary with two real retry
+  # driver calls instead of inspecting the capture's storage implementation.
+  def __test_settled_owner_handoff_dispatch?(
+    stale_work : Bool = false,
+    replaced_owner : Bool = false,
+  ) : Bool
+    parent_name = "handoff_parent"
+    root_name = "handoff_root"
+    next_name = "handoff_next"
+    work_name = "handoff_work"
+    dependency = "handoff_dependency"
+    old_work_def = @function_defs[work_name]?
+    old_work_arena = @function_def_arenas[work_name]?
+
+    replay_force_lower_callsite(dependency, __test_retry_handoff_replay(dependency), false,
+      requires_result: true).should be_true
+    replay_force_lower_callsite(work_name, __test_retry_handoff_replay(work_name), false,
+      requires_result: false).should be_true
+    @force_lower_provisional_dependencies[work_name] = Set{dependency}
+
+    parent = ForceLowerReplayCapture.new(parent_name, nil)
+    parent.binding = __test_retry_handoff_replay(parent_name)
+    parent.source = __test_retry_handoff_source(parent_name)
+    @force_lower_active_replay_captures[parent_name] = parent
+    @force_lower_current_replay_capture = parent
+
+    work = ForceLowerRetryRequest.new(work_name, [dependency], false,
+      __test_retry_handoff_replay(work_name), __test_retry_handoff_source(work_name), true)
+    handoff = ForceLowerRetryWorkHandoff.new
+    retain_force_lower_retry_work(handoff, work)
+    @force_lower_return_type_depth = 1
+    record_force_lower_retry_attempt(handoff, work, @force_lower_return_type_depth)
+
+    root = __test_captured_retry_handoff_pending(root_name, dependency, parent)
+    root.pending.retry_work_handoff = handoff
+    run_force_lower_retry_driver(root).should be_true
+    settled_force_lower_demand?(root_name, true).should be_true
+    settled_force_lower_demand?(work_name, true).should be_false
+    @force_lower_provisional_dependencies[work_name]?.should eq(Set{dependency})
+
+    if stale_work
+      foreign_arena, foreign_def = __test_retry_handoff_foreign_source(work_name)
+      @function_defs[work_name] = foreign_def
+      set_function_def_arena(work_name, foreign_arena)
+    end
+
+    next_parent = if replaced_owner
+                    replacement = ForceLowerReplayCapture.new(parent_name, nil)
+                    replacement.binding = __test_retry_handoff_replay(parent_name)
+                    replacement.source = __test_retry_handoff_source(parent_name)
+                    @force_lower_active_replay_captures[parent_name] = replacement
+                    @force_lower_current_replay_capture = replacement
+                    replacement
+                  else
+                    parent
+                  end
+    next_request = __test_captured_retry_handoff_pending(next_name, dependency, next_parent)
+    run_force_lower_retry_driver(next_request).should be_true
+
+    settled_force_lower_demand?(work_name, true) &&
+      !@force_lower_provisional_dependencies.has_key?(work_name)
+  ensure
+    if stale_work && work_name && old_work_def && old_work_arena
+      @function_defs[work_name] = old_work_def
+      set_function_def_arena(work_name, old_work_arena)
+    end
+    @force_lower_return_type_depth = 0
+    @force_lower_current_replay_capture = nil
+    @force_lower_active_replay_captures.clear
+    @force_lower_retry_work.clear
+    @force_lower_provisional_dependencies.delete("handoff_work")
+  end
+
+  private def __test_captured_retry_handoff_pending(
+    consumer : String,
+    producer : String,
+    parent : ForceLowerReplayCapture,
+  ) : ForceLowerSuspendedRequest
+    request = __test_retry_handoff_pending(consumer, producer)
+    capture = ForceLowerReplayCapture.new(consumer, parent)
+    capture.binding = __test_retry_handoff_replay(consumer)
+    capture.source = __test_retry_handoff_source(consumer)
+    request.pending.consumer_capture = capture
+    request.pending.consumer_requires_result = true
+    request.pending.consumer_force_depth = @force_lower_return_type_depth
+    request
+  end
+
   def __test_retry_handoff_link?(transplant : Bool) : Bool
     middle = "handoff_consumer"
     child_name = transplant ? "handoff_sibling" : middle
@@ -237,8 +327,10 @@ class Adamas::HIR::AstToHir
     )
   end
 
-  private def __test_retry_handoff_foreign_source : {Adamas::Compiler::Frontend::ArenaLike, Adamas::Compiler::Frontend::DefNode}
-    source = "def handoff_leaf\n  99\nend"
+  private def __test_retry_handoff_foreign_source(
+    name : String = "handoff_leaf",
+  ) : {Adamas::Compiler::Frontend::ArenaLike, Adamas::Compiler::Frontend::DefNode}
+    source = "def #{name}\n  99\nend"
     parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
     program = parser.parse_program
     parser.diagnostics.should be_empty
@@ -267,6 +359,26 @@ private def retry_handoff_fixture
 
     def handoff_ready
       handoff_leaf
+    end
+
+    def handoff_parent
+      1
+    end
+
+    def handoff_dependency
+      3
+    end
+
+    def handoff_root
+      handoff_dependency
+    end
+
+    def handoff_next
+      handoff_dependency
+    end
+
+    def handoff_work
+      handoff_dependency
     end
     CRYSTAL
   parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
@@ -323,5 +435,17 @@ describe "exact pending retry work handoff" do
 
   it "keeps a dispatched provisional body retry until its dependency can be lowered" do
     retry_handoff_fixture.__test_provisional_body_retry_survives_dispatch
+  end
+
+  it "dispatches settled-root sibling work in the next drive of the exact active parent" do
+    retry_handoff_fixture.__test_settled_owner_handoff_dispatch?.should be_true
+  end
+
+  it "drops settled-root sibling work after its exact source becomes stale" do
+    retry_handoff_fixture.__test_settled_owner_handoff_dispatch?(stale_work: true).should be_false
+  end
+
+  it "does not carry settled-root work into a replacement parent generation" do
+    retry_handoff_fixture.__test_settled_owner_handoff_dispatch?(replaced_owner: true).should be_false
   end
 end

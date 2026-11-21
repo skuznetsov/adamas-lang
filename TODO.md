@@ -29212,6 +29212,22 @@ changes. No stdlib edits.
   calls. Check where their suspension and replay are ordered before making
   any broader normal-exit claim.
 
+### Pending work from a settled source-result retry (2026-11-21)
+
+- [x] Retain unfinished exact retry work on the still-active physical parent
+  capture when a child result settles. Reopen parked requests after a progress
+  event and validate the current source and replay binding before dispatch.
+- The HIR retry and dependency queue specs pass all 31 examples. The new
+  cases cover consumption by the next child, replacement of the exact source,
+  and replacement of the parent capture with an otherwise identical binding.
+- Fresh S1 → S2 at source seal
+  `c672b59f3871467ab83543fb705673453d0ee26350c6157974b41d3cd7e9a425`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (204.86s) and bundled 1.18.2 (215.59s). Neither run produces S2.
+- [ ] Check source-call target provenance when a resumed named or narrowed
+  call uses an ABI alias. The reduced `SymbolCollector#visit` cycle remains
+  pending after preserving the work handoff.
+
 ### Source type admission in instance-size queries (2026-11-20)
 
 - [x] Check storage admissibility on the original components of a union or
