@@ -83735,9 +83735,10 @@ module Adamas::HIR
       end
 
       # Primitive/value types that need origin-specific dispatch (Int32, Bool,
-      # enums, structs) must keep the requested owner so the method is
-      # materialized under the concrete type, not the abstract template.
-      return true if inherited_value_dispatch_needs_origin?(raw_requested_owner)
+      # enums, structs, concrete Tuple/NamedTuple instances) must keep the
+      # requested owner so the method is materialized under the concrete type,
+      # not the abstract template or the shared Object body.
+      return true if value_receiver_owner?(raw_requested_owner)
 
       # For generic owner preservation, fall back to normalized comparison
       # so type aliases (e.g. Bytes → Slice(UInt8)) still collapse correctly.
@@ -95879,7 +95880,9 @@ module Adamas::HIR
                 args = split_generic_type_args(info.args).map(&.strip)
               end
             end
-            unless args.empty?
+            # The exact `Tuple()` is a known zero-element splat: bind `T` to
+            # the empty tuple so `{{T.size}}` expands to 0, not nil.
+            if !args.empty? || desc.name == "Tuple()"
               elems = [] of Adamas::Compiler::Semantic::MacroValue
               args.each do |arg|
                 elems << macro_value_for_type_name(arg)
@@ -95896,7 +95899,7 @@ module Adamas::HIR
         if info = split_generic_base_and_args(current)
           base = info.base
           args = split_generic_type_args(info.args).map(&.strip)
-          if base == "Tuple" && !args.empty? && !vars.has_key?("T")
+          if base == "Tuple" && (!args.empty? || current == "Tuple()") && !vars.has_key?("T")
             elems = [] of Adamas::Compiler::Semantic::MacroValue
             args.each do |arg|
               elems << macro_value_for_type_name(arg)
