@@ -15054,6 +15054,43 @@ module Adamas::HIR
       end
     end
 
+    # An unannotated def has no source enum return, and its result travels as
+    # the base-integer carrier. When every reachable return of this exact
+    # lowered body carries one enum identity (`i == 0 ? Col::Red : Col::Green`),
+    # publish it for this specialization only (never the base name: another
+    # specialization may return a different enum or a plain integer), so a
+    # caller keeps enum dispatch (`"#{pick(1)}"` prints `Green`, not `1`).
+    # Must run while `@enum_value_types` is still this function's ledger.
+    private def record_inferred_enum_return_identity(
+      ctx : LoweringContext,
+      node : Adamas::Compiler::Frontend::DefNode,
+      full_name : String,
+    ) : Nil
+      return unless node.return_type.nil?
+      @function_enum_return_names.delete(full_name)
+      return_type = ctx.function.return_type
+      return unless numeric_primitive?(return_type)
+
+      common_name = nil.as(String?)
+      blocks = reachable_blocks(ctx.function)
+      index = 0
+      while index < blocks.size
+        if ret = blocks.unsafe_fetch(index).terminator.as?(Return)
+          return unless value_id = ret.value
+          return unless enum_name = enum_value_name_for(ctx, value_id)
+          if existing = common_name
+            return unless existing == enum_name
+          else
+            common_name = enum_name
+          end
+        end
+        index += 1
+      end
+      return unless enum_name = common_name
+      return unless enum_base_type(enum_name) == return_type
+      @function_enum_return_names[full_name] = enum_name
+    end
+
     private def retain_function_enum_value_types(function_name : String) : Nil
       if enum_value_types = @enum_value_types
         if enum_value_types.empty?
@@ -88150,6 +88187,7 @@ module Adamas::HIR
       @current_typeof_locals = old_typeof_locals
       @current_typeof_local_names = old_typeof_local_names
 
+      record_inferred_enum_return_identity(ctx, node, full_name)
       retain_function_enum_value_types(func.name)
       @enum_value_types = old_enum_value_types
       @closure_ref_cells = saved_closure_ref_cells
