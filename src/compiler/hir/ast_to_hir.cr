@@ -36724,6 +36724,27 @@ module Adamas::HIR
       end
     end
 
+    # Text of a macro Text piece. The parser text already applied escapes and
+    # trim markers and keeps the whitespace before the next directive; the
+    # span only covers the first through last token, so slicing it turns
+    # `return {{m}}` into `return0`. Same contract as
+    # MacroExpander#macro_piece_text; the span is a fallback only.
+    private def macro_text_piece_content(
+      piece : Adamas::Compiler::Frontend::MacroPiece,
+      source : String?,
+      bytesize : Int32,
+    ) : String?
+      if text = piece.text
+        return text
+      end
+      return nil unless source && (span = piece.span)
+      start = span.start_offset
+      length = span.end_offset - start
+      return nil if length <= 0 || start < 0 || start >= bytesize
+      length = bytesize - start if start + length > bytesize
+      source.byte_slice(start, length)
+    end
+
     private def macro_literal_active_texts(node : Adamas::Compiler::Frontend::MacroLiteralNode) : Array(String)
       texts = [] of String
       control_stack = [] of {Bool, Bool, Bool} # {parent_active, branch_taken, active}
@@ -36735,16 +36756,7 @@ module Adamas::HIR
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
           next unless active
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            next if length <= 0
-            next if start < 0 || start >= bytesize
-            if start + length > bytesize
-              length = bytesize - start
-            end
-            texts << source.byte_slice(start, length)
-          elsif text = piece.text
+          if text = macro_text_piece_content(piece, source, bytesize)
             texts << text
           end
         when Adamas::Compiler::Frontend::MacroPiece::Kind::ControlStart
@@ -92736,6 +92748,8 @@ module Adamas::HIR
         lower_spawn(ctx, node)
       when Adamas::Compiler::Frontend::SelectNode
         lower_select(ctx, node)
+      when Adamas::Compiler::Frontend::AsmNode
+        lower_asm(ctx, node)
       else
         if env_has?("DEBUG_LOWER_UNSUPPORTED")
           STDERR.puts "[LOWER_UNSUPPORTED] #{node.class.name}"
@@ -96148,6 +96162,20 @@ module Adamas::HIR
     end
 
     # Lower macro if/elsif/else at compile time
+    # Inline assembly has no HIR form. Its stdlib users are the fiber context
+    # switches, whose whole body the LLVM backend replaces
+    # (LLVMIRGenerator#emit_fiber_swapcontext_override matches the mangled
+    # `Fiber$Dswapcontext` prefix); there the statement is never executed.
+    # Anywhere else, dropping it would silently change the program.
+    private def lower_asm(ctx : LoweringContext, node : Adamas::Compiler::Frontend::AsmNode) : ValueId
+      unless ctx.function.name.starts_with?("Fiber.swapcontext")
+        raise LoweringError.new("inline asm is not supported outside backend-owned bodies (#{ctx.function.name})", node)
+      end
+      nil_lit = Literal.new(ctx.next_id, TypeRef::NIL, nil)
+      ctx.emit(nil_lit)
+      nil_lit.id
+    end
+
     private def lower_macro_if(ctx : LoweringContext, node : Adamas::Compiler::Frontend::MacroIfNode) : ValueId
       # Try to evaluate condition at compile time
       result = try_evaluate_macro_condition(node.condition)
@@ -97499,13 +97527,7 @@ module Adamas::HIR
       pieces.each do |piece|
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            next if length <= 0 || start < 0 || start >= bytesize
-            length = bytesize - start if start + length > bytesize
-            builder << source.byte_slice(start, length)
-          elsif text = piece.text
+          if text = macro_text_piece_content(piece, source, bytesize)
             builder << text
           end
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Expression
@@ -97541,13 +97563,7 @@ module Adamas::HIR
       pieces.each do |piece|
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            next if length <= 0 || start < 0 || start >= bytesize
-            length = bytesize - start if start + length > bytesize
-            builder << source.byte_slice(start, length)
-          elsif text = piece.text
+          if text = macro_text_piece_content(piece, source, bytesize)
             builder << text
           end
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Expression
@@ -97625,14 +97641,7 @@ module Adamas::HIR
 
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            if length > 0 && start >= 0 && start < bytesize
-              length = bytesize - start if start + length > bytesize
-              builder << source.byte_slice(start, length)
-            end
-          elsif text = piece.text
+          if text = macro_text_piece_content(piece, source, bytesize)
             builder << text
           end
           i += 1
