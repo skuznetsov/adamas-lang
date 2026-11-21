@@ -29635,3 +29635,18 @@ changes. No stdlib edits.
   With a nonzero StaticArray, Crystal evaluates receiver, index, then RHS
   (`CDE`), while the parent reports `DCE`. The same ordering gap is visible
   with zero-byte elements. HIR lowers the RHS before evaluating the target.
+
+### Zero-byte Nil fields in Crystal structs (2026-11-21)
+
+- [x] Use the shared nominal ivar storage rule for `Nil` in both classes
+  and structs. The previous owner-kind test reserved a pointer word in
+  structs even though MIR field accesses already omit Nil memory traffic.
+- Differential fixtures agree with Crystal 1.22.3 for all-Nil structs,
+  `GenericNil(Nil)`, adjacent nonzero ivars, raw pointer stride, and
+  embedding an empty struct in a class. Lazy and eager HIR also pass the
+  Nil class-field and packed C struct regressions. A full-prelude Hash
+  insertion and lookup smoke test exits successfully.
+- Fresh S1 → S2 at source seal
+  `e34850d63278f855295f731835f49eba9909e80f95d7a0be3c9730f31162245c`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (207.70s) and bundled stdlib 1.18.2 (209.89s). Neither run produces S2.
