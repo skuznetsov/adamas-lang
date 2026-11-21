@@ -29341,3 +29341,18 @@ changes. No stdlib edits.
   `a710be2d2add6bd6e18a2a358aa00eaaf05987d6ddb0c14f76255d86e0f73fe7`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (196.66s) and bundled 1.18.2 (201.83s). Neither run produces S2.
+
+### Forwarded interpolation result typing (2026-11-21)
+
+- [x] Carry the nominal String result of an interpolated callback through an
+  exact forwarding yield. The interpolation still lowers its inputs and
+  effects, and every selected invocation must satisfy its source contract.
+- The differential regression checks virtual inputs, evaluation order,
+  incompatible result types, and an invalid interpolation part in Crystal
+  1.22.3 and fresh S1 in lazy and eager HIR. The existing direct callback
+  regression passes.
+- Fresh S1 → S2 at source seal
+  `4d0e13c06903d2b6629470d626b82a99df2a6c8aa2c2f4fb8755f508550c42bc`
+  stops at the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (203.35s) and bundled stdlib 1.18.2
+  (214.93s). Neither run produces S2.

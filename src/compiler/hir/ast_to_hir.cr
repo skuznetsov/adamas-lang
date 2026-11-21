@@ -1426,12 +1426,14 @@ module Adamas::HIR
     private record InlineCallbackSourceWitness,
       inputs : Array(SourceCallArgument),
       result : SourceCallArgument,
-      subtype_stable_input_indices : Array(Int32) = [] of Int32
+      subtype_stable_input_indices : Array(Int32) = [] of Int32,
+      input_independent_result_type : Bool = false
 
     private record InlineCallbackExpressionWitness,
       value : SourceCallArgument,
       input_leaves : Array(Int32) = [] of Int32,
-      fixed_initializer_leaves : Array(Int32) = [] of Int32
+      fixed_initializer_leaves : Array(Int32) = [] of Int32,
+      input_independent_result_type : Bool = false
 
     private alias IncludedModuleDefOrigin = Tuple(
       Adamas::Compiler::Frontend::DefNode,
@@ -79812,7 +79814,7 @@ module Adamas::HIR
                 forwarded_source, lexical_locals,
               ) || return nil
               InlineCallbackSourceWitness.new(
-                source_inputs, result.value, result.fixed_initializer_leaves.uniq.sort,
+                source_inputs, result.value, result.fixed_initializer_leaves.uniq.sort, result.input_independent_result_type,
               )
             end
           end
@@ -79925,7 +79927,10 @@ module Adamas::HIR
       return nil unless lexical_source.source_def.try(&.same?(callback.definition)) &&
                         lexical_source.source_arena.try(&.same?(callback.arena))
       source = callback.early_source || return nil
-      source if inline_callback_forward_source_inputs_stable?(source)
+      # A fixed expression kind determines the type of a normal result for
+      # every admitted input subtype. Argument shape, callback effects, and
+      # reachability are still checked by ordinary lowering.
+      source if source.input_independent_result_type || inline_callback_forward_source_inputs_stable?(source)
     end
 
     private def inline_block_source_witness_for_expr(
@@ -79980,7 +79985,8 @@ module Adamas::HIR
           actual
         end
         return InlineCallbackExpressionWitness.new(forwarded_source.result,
-          fixed_initializer_leaves: inline_callback_forwarded_yield_stable_input_indices(forwarded_source, actuals))
+          fixed_initializer_leaves: inline_callback_forwarded_yield_stable_input_indices(forwarded_source, actuals),
+          input_independent_result_type: forwarded_source.input_independent_result_type)
       when Adamas::Compiler::Frontend::AsNode
         target_name = resolve_type_name_in_context(safe_slice_to_string(node.target_type) || "")
         target = source_call_argument_from_name(target_name)
@@ -80020,6 +80026,7 @@ module Adamas::HIR
         SourceCallArgument.new(tuple_type, false, tuple_values: values)
       when Adamas::Compiler::Frontend::NumberNode,
            Adamas::Compiler::Frontend::StringNode,
+           Adamas::Compiler::Frontend::StringInterpolationNode,
            Adamas::Compiler::Frontend::CharNode,
            Adamas::Compiler::Frontend::RegexNode,
            Adamas::Compiler::Frontend::BoolNode,
@@ -80027,7 +80034,7 @@ module Adamas::HIR
            Adamas::Compiler::Frontend::SymbolNode
         type = infer_type_from_expr(expr, self_type_name) || return nil
         return nil if type == TypeRef::VOID || type.null_ptr?
-        SourceCallArgument.new(type, false)
+        return InlineCallbackExpressionWitness.new(SourceCallArgument.new(type, false), input_independent_result_type: true)
       else
         nil
       end
