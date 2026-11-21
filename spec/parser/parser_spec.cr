@@ -893,7 +893,7 @@ bar")
     parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
     program = parser.parse_program
 
-    # Crystal allows this - ( ) is an empty tuple (Nil), so -() is valid syntax
+    # An empty group parses as Nil, so -() is syntactically valid.
     # The error comes later at semantic stage: "undefined method '-' for Nil"
     parser.diagnostics.should be_empty
     program.roots.size.should eq(1)

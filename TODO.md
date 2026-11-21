@@ -29233,3 +29233,20 @@ changes. No stdlib edits.
 - [ ] Check metaclass arguments and constructor visibility in unevaluated
   type expressions. Native storage for addressable Proc slots remains
   a separate layout dependency.
+
+### Whitespace and argument boundaries in super calls (2026-11-20)
+
+- [x] Route space-separated superclass calls through the normal command
+  argument-start rules while retaining the adjacent-parenthesis, block, and
+  index grammar. Parse an empty expression group in command position as Nil.
+- All 54 parser specs and the no-prelude runtime differential pass. Crystal
+  1.22.3 and Adamas in lazy and eager HIR agree on an explicitly empty list,
+  a grouped Nil argument, a grouped expression with a postfix call, unary
+  arguments with and without parentheses, and block attachment.
+- Fresh S1 → S2 at source seal
+  `bd38ab4d5a4af5838a9fa4e0dc5f9d4c62c15c8f65d30270223f852204af45b1`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (255.10s) and bundled 1.18.2 (255.26s). Neither run produces S2.
+- [ ] Restore inferred results after lazily lowering explicit parent calls.
+  An unannotated parent with default arguments can still lose the result of
+  `super()` even when its empty argument list is parsed correctly.

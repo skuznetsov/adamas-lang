@@ -88,6 +88,47 @@ describe "Adamas::Compiler::Frontend::Parser" do
       arg_node = arena[args[0]].as(Adamas::Compiler::Frontend::BinaryNode)
     end
 
+    it "keeps a spaced group and its postfix call inside the first argument" do
+      source = "class Child < Parent; def foo(x, y); super (x + 1).abs, y; end; end"
+      parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
+      program = parser.parse_program
+      parser.diagnostics.should be_empty
+
+      arena = program.arena
+      method = fetch_method(arena, fetch_class(program).body.not_nil!.first)
+      args = fetch_super(arena, method).args.not_nil!
+      args.size.should eq(2)
+      arena[args[0]].should be_a(Adamas::Compiler::Frontend::MemberAccessNode)
+    end
+
+    it "passes a spaced empty group as one Nil argument" do
+      source = "class Child < Parent; def foo(x); super (); end; end"
+      parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
+      program = parser.parse_program
+      parser.diagnostics.should be_empty
+
+      arena = program.arena
+      method = fetch_method(arena, fetch_class(program).body.not_nil!.first)
+      args = fetch_super(arena, method).args.not_nil!
+      args.size.should eq(1)
+      arena[args[0]].should be_a(Adamas::Compiler::Frontend::NilNode)
+    end
+
+    it "starts a parenthesized or command super's positional splat" do
+      ["super(*x)", "super *x"].each do |call|
+        source = "class Child < Parent; def foo(x); #{call}; end; end"
+        parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
+        program = parser.parse_program
+        parser.diagnostics.should be_empty
+
+        arena = program.arena
+        method = fetch_method(arena, fetch_class(program).body.not_nil!.first)
+        args = fetch_super(arena, method).args.not_nil!
+        args.size.should eq(1)
+        arena[args[0]].should be_a(Adamas::Compiler::Frontend::SplatNode)
+      end
+    end
+
     it "parses super with multiple arguments" do
       source = <<-CRYSTAL
       class Child < Parent

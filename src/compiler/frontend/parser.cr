@@ -5009,17 +5009,38 @@ module Adamas
           end
         end
 
-        # A sign starts a no-parentheses `super` argument only when its operand
-        # is adjacent, matching Crystal's command-argument boundary. Whitespace
-        # leaves the sign for the surrounding binary expression.
-        private def super_sign_starts_command_argument?(token : Token) : Bool
-          return false unless token.kind.in?(Token::Kind::Plus, Token::Kind::Minus)
+        # Crystal parses `super` arguments with the ordinary call grammar
+        # (parse_call_args): after a space on the same line, any token that can
+        # begin an expression starts the argument list unless it is a
+        # terminator, an infix operator, or a sign/splat followed by a space.
+        # Reuse that command-call boundary instead of an allowlist of token
+        # kinds: every missing kind (string interpolation, splats, `::Path`,
+        # `->`, sizeof/pointerof, heredocs) silently became an implicit-args
+        # `super` that forwarded the enclosing def's parameters instead.
+        private def super_command_argument_start?(super_token : Token) : Bool
+          token = current_token
+          return false unless token.span.start_line == super_token.span.end_line
+          # `super[i]` / `super.m` apply to the call result, not arguments.
+          return false unless token.span.start_offset > super_token.span.end_offset
+          return true if named_arg_start?
 
-          operand_offset = token.span.end_offset
-          return false if operand_offset < 0
-          return true if operand_offset >= @source.bytesize
-
-          !@source.byte_at(operand_offset).unsafe_chr.ascii_whitespace?
+          case token.kind
+          when Token::Kind::Operator
+            # A spaced `.m` is member access on the result, never an argument.
+            return false if slice_eq?(token.slice, ".")
+          when Token::Kind::ColonColon
+            # `::` starts an absolute path only when no space follows it.
+            next_offset = token.span.end_offset
+            return false if next_offset >= 0 && next_offset < @source.bytesize &&
+                            @source.byte_at(next_offset).unsafe_chr.ascii_whitespace?
+          when Token::Kind::Amp
+            # Block captures are adjacent (`&blk`); `super & x` is bitwise and.
+            return block_argument_amp?
+          when Token::Kind::LParen
+            # A spaced group and its postfix operators belong to argument 1.
+            return true
+          end
+          !call_without_parens_disallowed?(token, allow_unary_prefix: true)
         end
 
         # Phase 39: Parse super (call parent method)
@@ -5031,7 +5052,7 @@ module Adamas
 
           # Check if there are parentheses
           token = current_token
-          if token.kind == Token::Kind::LParen
+          if token.kind == Token::Kind::LParen && token.span.start_offset == super_token.span.end_offset
             # Explicit argument list: super() or super(args)
             advance # consume (
             skip_trivia
@@ -5144,20 +5165,9 @@ module Adamas
             named_b = [] of NamedArgument
 
             skip_trivia
-            arg_token = current_token
-            arg_starter = named_arg_start? || arg_token.kind.in?(
-              Token::Kind::Identifier, Token::Kind::InstanceVar, Token::Kind::ClassVar, Token::Kind::GlobalVar,
-              Token::Kind::Number, Token::Kind::String, Token::Kind::Char, Token::Kind::Symbol, Token::Kind::Regex,
-              # No LBrace: like Crystal, `super { ... }` attaches a block to the
-              # implicit-args super call instead of passing a hash/tuple literal.
-              Token::Kind::LParen, Token::Kind::LBracket,
-              Token::Kind::True, Token::Kind::False, Token::Kind::Nil,
-              Token::Kind::Self, Token::Kind::Typeof, Token::Kind::Yield,
-              Token::Kind::Not, Token::Kind::Tilde,
-              Token::Kind::AmpPlus, Token::Kind::AmpMinus
-            ) || super_sign_starts_command_argument?(arg_token)
-
-            unless current_token.kind.in?(Token::Kind::Newline, Token::Kind::EOF, Token::Kind::Semicolon, Token::Kind::End, Token::Kind::Rescue, Token::Kind::Ensure) || !arg_starter
+            # `super { ... }` stays an implicit-args super with a block: LBrace
+            # (like `do`) never starts a command argument.
+            if super_command_argument_start?(super_token)
               loop do
                 if block_argument_amp?
                   amp_token = current_token
@@ -10826,11 +10836,11 @@ module Adamas
           @paren_depth += 1 # Entering parentheses context
           skip_whitespace_and_optional_newlines
 
-          # Empty grouping '()' → empty tuple literal
+          # An empty group is a Nil expression, including in a command argument.
           if current_token.kind == Token::Kind::RParen
             @paren_depth -= 1
             advance
-            return @arena.add_typed(TupleLiteralNode.new(lparen.span.cover(previous_token.not_nil!.span), [] of ExprId))
+            return @arena.add_typed(NilNode.new(lparen.span.cover(previous_token.not_nil!.span)))
           end
           # Parse first expression (allow assignments and splat for tuples/groupings)
           expr = parse_grouping_element
