@@ -55614,9 +55614,7 @@ module Adamas::HIR
       return nil unless receiver_id && args.size == 1
       normalized = normalize_pointer_store_receiver(ctx, receiver_id, ctx.type_of(args[0]))
       return nil unless normalized
-      store_node = PointerStore.new(ctx.next_id, TypeRef::VOID, normalized[0], args[0], nil)
-      ctx.emit(store_node)
-      store_node.id
+      lower_pointer_assignment(ctx, normalized[0], normalized[1], args[0])
     end
 
     private def lower_primitive_pointer_add(
@@ -56447,88 +56445,91 @@ module Adamas::HIR
       TypeRef::VOID
     end
 
-    # Pointer(T)#value= stores through a raw PointerStore, so assignment syntax
-    # must perform the same source-type check and contextual literal conversion
-    # that the declared setter parameter `value : T` would receive.
-    private def pointer_value_store_value(
+    # The selected setter argument is the expression result. Any additional
+    # coercion for the storage slot belongs only to the PointerStore operand.
+    private def lower_pointer_assignment(
       ctx : LoweringContext,
+      pointer_id : ValueId,
       pointer_type : TypeRef,
       value_id : ValueId,
+      index : ValueId? = nil,
       source_node : Adamas::Compiler::Frontend::Node? = nil,
       error_node : Adamas::Compiler::Frontend::Node? = nil,
+      source_arena : Adamas::Compiler::Frontend::ArenaLike = @arena,
     ) : ValueId
-      return value_id if pointer_type == TypeRef::POINTER
-
       pointer_desc = @module.get_type_descriptor(pointer_type)
-      if pointer_desc && pointer_desc.kind == TypeKind::Pointer
-        element_type = pointer_desc.type_params.first? || pointer_element_type(pointer_desc.name)
-      else
-        element_type = pointer_element_type(get_type_name_from_ref(pointer_type))
-      end
-      # Pointer(Void) is the deliberately untyped/raw pointer contract. It has
-      # no source-level pointee restriction to enforce here.
-      return value_id if element_type == TypeRef::VOID
-
+      element_type = pointer_desc.try(&.type_params.first?) || pointer_element_type(get_type_name_from_ref(pointer_type))
       value_type = ctx.type_of(value_id)
-      return value_id if value_type == TypeRef::VOID || value_type == element_type
-
-      if needs_union_coercion?(value_type, element_type) ||
-         (!numeric_primitive?(value_type) && !numeric_primitive?(element_type) &&
-          declared_type_match_score(value_type, get_type_name_from_ref(element_type)) != nil)
-        return coerce_value_to_type(ctx, value_id, element_type)
+      stored_value = value_id
+      # Pointer(Void) is the raw storage contract and has no pointee restriction.
+      if element_type != TypeRef::VOID && value_type != TypeRef::VOID && value_type != element_type
+        if needs_union_coercion?(value_type, element_type) ||
+           (!numeric_primitive?(value_type) && !numeric_primitive?(element_type) &&
+            declared_type_match_score(value_type, get_type_name_from_ref(element_type)) != nil)
+          stored_value = coerce_value_to_type(ctx, value_id, element_type)
+        elsif autocast_target = pointer_numeric_assignment_target(source_node, source_arena, value_type, element_type)
+          value_id = coerce_value_to_type(ctx, value_id, autocast_target)
+          stored_value = coerce_value_to_type(ctx, value_id, element_type)
+        else
+          expected_name = get_type_name_from_ref(element_type)
+          actual_name = get_type_name_from_ref(value_type)
+          setter = index ? "[]=" : "value="
+          raise LoweringError.new(
+            "expected Pointer(#{expected_name})##{setter} value to be #{expected_name}, not #{actual_name}",
+            error_node || source_node,
+          )
+        end
       end
-
-      if literal_target = pointer_numeric_literal_target(source_node, value_type, element_type)
-        converted = coerce_value_to_type(ctx, value_id, literal_target)
-        return coerce_value_to_type(ctx, converted, element_type)
-      end
-
-      expected_name = get_type_name_from_ref(element_type)
-      actual_name = get_type_name_from_ref(value_type)
-      raise LoweringError.new(
-        "expected Pointer(#{expected_name})#value= value to be #{expected_name}, not #{actual_name}",
-        error_node || source_node,
-      )
+      ctx.emit(PointerStore.new(ctx.next_id, TypeRef::VOID, pointer_id, stored_value, index))
+      value_id
     end
 
-    private def pointer_numeric_literal_target(
+    private def pointer_numeric_assignment_target(
       source_node : Adamas::Compiler::Frontend::Node?,
+      source_arena : Adamas::Compiler::Frontend::ArenaLike,
       source_type : TypeRef,
       target_type : TypeRef,
     ) : TypeRef?
       return nil unless numeric_primitive?(source_type)
-      parts = pointer_numeric_literal_parts(source_node)
-      return nil unless parts
-      number = parts[0]
-      negative = parts[1]
+      literal = pointer_numeric_literal_parts(source_node, source_arena)
 
       if target_desc = @module.get_type_descriptor(target_type)
         if target_desc.kind == TypeKind::Union
-          matches = [] of TypeRef
+          matched = nil.as(TypeRef?)
           split_union_type_name(target_desc.name).each do |variant_name|
             variant_type = type_ref_for_name(variant_name.strip)
-            if variant_type != TypeRef::VOID && numeric_primitive?(variant_type) &&
-               pointer_numeric_literal_fits?(number, negative, variant_type)
-              matches << variant_type
-            end
+            next unless pointer_numeric_autocast_candidate?(source_type, variant_type, literal)
+            return nil if matched
+            matched = variant_type
           end
-          return matches.first if matches.size == 1
-          return nil
+          return matched
         end
       end
 
-      numeric_primitive?(target_type) && pointer_numeric_literal_fits?(number, negative, target_type) ? target_type : nil
+      target_type if pointer_numeric_autocast_candidate?(source_type, target_type, literal)
+    end
+
+    private def pointer_numeric_autocast_candidate?(
+      source_type : TypeRef,
+      target_type : TypeRef,
+      literal : {Adamas::Compiler::Frontend::NumberNode, Bool}?,
+    ) : Bool
+      return true if source_integer_domain_subset?(source_type, target_type)
+      return true if source_type == TypeRef::FLOAT32 && target_type == TypeRef::FLOAT64
+      return false unless literal
+      pointer_numeric_literal_fits?(literal[0], literal[1], target_type)
     end
 
     private def pointer_numeric_literal_parts(
       source_node : Adamas::Compiler::Frontend::Node?,
+      source_arena : Adamas::Compiler::Frontend::ArenaLike = @arena,
     ) : {Adamas::Compiler::Frontend::NumberNode, Bool}?
       case source_node
       when Adamas::Compiler::Frontend::NumberNode
         {source_node, false}
       when Adamas::Compiler::Frontend::UnaryNode
         operator = String.new(source_node.operator)
-        operand = @arena[source_node.operand]
+        operand = source_arena[source_node.operand]
         if operand.is_a?(Adamas::Compiler::Frontend::NumberNode)
           case operator
           when "-"
@@ -134927,29 +134928,22 @@ module Adamas::HIR
       end
 
       # ptr.value= or ptr[index]= -> PointerStore
-      if receiver_id && (method_name == "value=" || method_name == "[]=")
+      if receiver_id && !has_block_call && !has_named_args && !source_has_splat &&
+         ((method_name == "value=" && args.size == 1) || (method_name == "[]=" && args.size == 2))
         receiver_type = ctx.type_of(receiver_id)
         recv_type_desc = @module.get_type_descriptor(receiver_type)
         if recv_type_desc && recv_type_desc.kind == TypeKind::Union
-          if value_type = args.first?
-            if unwrapped = unwrap_pointer_union(ctx, receiver_id, receiver_type, ctx.type_of(value_type), true)
-              receiver_id, receiver_type = unwrapped
-              recv_type_desc = @module.get_type_descriptor(receiver_type)
-            end
+          if unwrapped = unwrap_pointer_union(ctx, receiver_id, receiver_type, ctx.type_of(args.last), true)
+            receiver_id, receiver_type = unwrapped
+            recv_type_desc = @module.get_type_descriptor(receiver_type)
           end
         end
         is_pointer_type = receiver_type == TypeRef::POINTER ||
                           (recv_type_desc && recv_type_desc.kind == TypeKind::Pointer)
         if is_pointer_type
-          if method_name == "value=" && args.size == 1
-            store_node = PointerStore.new(ctx.next_id, TypeRef::VOID, receiver_id, args[0], nil)
-            ctx.emit(store_node)
-            return store_node.id
-          elsif method_name == "[]=" && args.size == 2
-            store_node = PointerStore.new(ctx.next_id, TypeRef::VOID, receiver_id, args[1], args[0])
-            ctx.emit(store_node)
-            return store_node.id
-          end
+          source_value = call_args.last?.try { |arg| call_arena[arg] }
+          index = method_name == "[]=" ? args[0] : nil
+          return lower_pointer_assignment(ctx, receiver_id, receiver_type, args.last, index, source_value, node, call_arena)
         end
       end
 
@@ -157812,13 +157806,7 @@ module Adamas::HIR
                           (type_desc && type_desc.kind == TypeKind::Pointer)
 
         if is_pointer_type && index_ids.size == 1
-          # Pointer store: ptr[i] = val -> PointerStore with index
-          store_type = type_desc.try(&.type_params.first?) || ctx.type_of(value_id)
-          store_type = TypeRef::INT32 if store_type == TypeRef::VOID
-          store_value = coerce_value_to_type(ctx, value_id, store_type)
-          store_node = PointerStore.new(ctx.next_id, store_type, object_id, store_value, index_ids.first)
-          ctx.emit(store_node)
-          return value_id
+          return lower_pointer_assignment(ctx, object_id, object_type, value_id, index_ids.first, value_node, target_node, source_arena)
         end
 
         # Check if this is an array-like type (which uses IndexSet for element assignment)
@@ -158007,10 +157995,7 @@ module Adamas::HIR
           is_pointer_type = object_type == TypeRef::POINTER ||
                             (type_desc && type_desc.kind == TypeKind::Pointer)
           if is_pointer_type
-            stored_value = pointer_value_store_value(ctx, object_type, value_id, @arena[node.value], target_node)
-            store_node = PointerStore.new(ctx.next_id, TypeRef::VOID, object_id, stored_value, nil)
-            ctx.emit(store_node)
-            return store_node.id
+            return lower_pointer_assignment(ctx, object_id, object_type, value_id, source_node: value_node, error_node: target_node, source_arena: source_arena)
           end
         end
 
@@ -159427,12 +159412,7 @@ module Adamas::HIR
                           (type_desc && type_desc.kind == TypeKind::Pointer)
 
         if is_pointer_type && index_ids.size == 1
-          store_type = type_desc.try(&.type_params.first?) || ctx.type_of(value_id)
-          store_type = TypeRef::INT32 if store_type == TypeRef::VOID
-          store_value = coerce_value_to_type(ctx, value_id, store_type)
-          store_node = PointerStore.new(ctx.next_id, store_type, object_id, store_value, index_ids.first)
-          ctx.emit(store_node)
-          return value_id
+          return lower_pointer_assignment(ctx, object_id, object_type, value_id, index_ids.first, error_node: target_node)
         end
 
         is_array_type = type_desc && (type_desc.kind == TypeKind::Array ||
@@ -159517,10 +159497,7 @@ module Adamas::HIR
           is_pointer_type = object_type == TypeRef::POINTER ||
                             (type_desc && type_desc.kind == TypeKind::Pointer)
           if is_pointer_type
-            stored_value = pointer_value_store_value(ctx, object_type, value_id, nil, target_node)
-            store_node = PointerStore.new(ctx.next_id, TypeRef::VOID, object_id, stored_value, nil)
-            ctx.emit(store_node)
-            return store_node.id
+            return lower_pointer_assignment(ctx, object_id, object_type, value_id, error_node: target_node)
           end
         end
 

@@ -1,3 +1,16 @@
+### Pointer assignment source result
+
+- [x] Keep the value passed to a typed Pointer setter separate from the
+  physical storage operation and its union wrapper. The assignment expression
+  returns the resolved setter argument, including contextual literal typing.
+  The focused regression matches Crystal 1.22.3 in eager and lazy HIR for
+  direct and indexed assignments and rejects narrowing and invalid return
+  types. The existing nullable Pointer storage regression also passes.
+- [ ] Fresh S1-to-S2 at source seal
+  `ace6bd1ed3af8022d4e1e4840d7363e846fb7b40ce4de612ecb598d6d390460d`
+  reaches the existing pending `CLI#run_check` result with installed 1.22.3
+  (200s) and bundled 1.18.2 (208s). Both runs end before producing S2.
+
 ### Recursive source result replay
 
 - [x] Prove a normal exit through an LLVM-only atomic operation using the
