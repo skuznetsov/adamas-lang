@@ -67916,23 +67916,27 @@ module Adamas::HIR
       params = desc.type_params
       return false if params.empty?
       params.all? do |et|
-        case et
-        when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8, TypeRef::INT16,
-             TypeRef::UINT16, TypeRef::INT32, TypeRef::UINT32, TypeRef::FLOAT32,
-             TypeRef::CHAR, TypeRef::SYMBOL, TypeRef::INT64, TypeRef::UINT64, TypeRef::FLOAT64,
-             TypeRef::INT128, TypeRef::UINT128
+        if hir_builtin_tuple_scalar?(et)
           true
+        elsif ed = @module.get_type_descriptor(et)
+          # Enum identity is nominal while its integer carrier remains scalar.
+          enum_base_type_for_ref(et) != nil ||
+            ed.kind == TypeKind::Primitive || hir_primitive_tuple_type?(et)
         else
-          if ed = @module.get_type_descriptor(et)
-            # Enum identity lives in the sidecar while the descriptor remains
-            # nominal (Struct); its integer carrier still makes it a scalar
-            # tuple leaf.
-            enum_base_type_for_ref(et) != nil ||
-              ed.kind == TypeKind::Primitive || hir_primitive_tuple_type?(et)
-          else
-            false
-          end
+          false
         end
+      end
+    end
+
+    private def hir_builtin_tuple_scalar?(type : TypeRef) : Bool
+      case type
+      when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8, TypeRef::INT16,
+           TypeRef::UINT16, TypeRef::INT32, TypeRef::UINT32, TypeRef::FLOAT32,
+           TypeRef::CHAR, TypeRef::SYMBOL, TypeRef::INT64, TypeRef::UINT64, TypeRef::FLOAT64,
+           TypeRef::INT128, TypeRef::UINT128
+        true
+      else
+        false
       end
     end
 
@@ -142055,15 +142059,7 @@ module Adamas::HIR
     # Compute the byte size of an element in a tuple at the HIR level.
     # Must match the MIR tuple layout logic in register_tuple_types.
     private def hir_element_byte_size(type_ref : TypeRef) : Int32
-      # Primitives have no HIR TypeDescriptor — resolve by TypeRef id directly.
-      case type_ref
-      when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8 then return 1
-      when TypeRef::INT16, TypeRef::UINT16              then return 2
-      when TypeRef::INT32, TypeRef::UINT32,
-           TypeRef::FLOAT32, TypeRef::CHAR, TypeRef::SYMBOL then return 4
-      when TypeRef::INT64, TypeRef::UINT64,
-           TypeRef::FLOAT64 then return 8
-      end
+      return type_size(type_ref) if hir_builtin_tuple_scalar?(type_ref)
       if enum_base = enum_base_type_for_ref(type_ref)
         return hir_element_byte_size(enum_base)
       end
@@ -142089,14 +142085,7 @@ module Adamas::HIR
     # stored inline (size > 8) and all other types (reference/struct/tuple/
     # array/pointer) align to pointer-word (8 bytes).
     private def hir_element_byte_align(type_ref : TypeRef) : Int32
-      case type_ref
-      when TypeRef::BOOL, TypeRef::INT8, TypeRef::UINT8 then return 1
-      when TypeRef::INT16, TypeRef::UINT16              then return 2
-      when TypeRef::INT32, TypeRef::UINT32,
-           TypeRef::FLOAT32, TypeRef::CHAR, TypeRef::SYMBOL then return 4
-      when TypeRef::INT64, TypeRef::UINT64,
-           TypeRef::FLOAT64 then return 8
-      end
+      return type_alignment(type_ref) if hir_builtin_tuple_scalar?(type_ref)
       if enum_base = enum_base_type_for_ref(type_ref)
         return hir_element_byte_align(enum_base)
       end

@@ -84,6 +84,12 @@ module Adamas
       # HIR values that are compile-time constants (Literal, GlobalRef) — no rc_inc/rc_dec needed
       @hir_constant_values : ::Set(HIR::ValueId)
 
+      # StaticArray specializations whose direct scalar Tuple element was
+      # admitted to the bounded inline-value ABI. These use the same settled
+      # MIR geometry for allocation and field copies; small and nested tuples
+      # retain their existing carrier decisions.
+      @wide_scalar_tuple_static_arrays : ::Set(TypeRef) = ::Set(TypeRef).new
+
       # Mapping from HIR BlockId to MIR BlockId
       @block_map : ::Array(BlockId?)
 
@@ -4054,18 +4060,65 @@ module Adamas
 
           hir_ref = Adamas::HIR::TypeRef.new(Adamas::HIR::TypeRef::FIRST_USER_TYPE + index.to_u32)
           mir_ref = convert_type(hir_ref)
-          next if @mir_module.type_registry.get(mir_ref)
           next unless element_ref = desc.type_params.first?
+          next unless count = Adamas::LayoutContract.static_array_count(desc.name)
+          next unless count > 0_u64
+
+          storage_element_ref = storage_hir_type_ref(element_ref, type_descriptors)
+          if elem_type = @mir_module.type_registry.get(convert_type(storage_element_ref))
+            if wide_direct_scalar_tuple_type?(elem_type)
+              elem_size = container_elem_storage_size_u64(elem_type)
+              next unless elem_size > 0_u64 && count <= UInt64::MAX // elem_size
+              elem_align = container_elem_alignment_u32(elem_type)
+              size = elem_size * count
+
+              mir_type = @mir_module.type_registry.get(mir_ref)
+              if mir_type
+                mir_type.kind = TypeKind::Struct
+                mir_type.name = desc.name
+                mir_type.size = size
+                mir_type.alignment = elem_align
+                mir_type.set_element_type(elem_type)
+              else
+                mir_type = @mir_module.type_registry.create_type_with_id(
+                  mir_ref.id, TypeKind::Struct, desc.name, size, elem_align
+                )
+                mir_type.set_element_type(elem_type)
+              end
+
+              @wide_scalar_tuple_static_arrays << mir_ref
+              next
+            end
+          end
+
+          # Keep the pre-existing registration rule for a missing small scalar
+          # tuple array. In particular, do not reclassify existing small or
+          # nested tuple entries as part of the wide-geometry correction.
+          next if @mir_module.type_registry.get(mir_ref)
           next unless elem_type = @mir_module.type_registry.get(convert_type(element_ref))
           next unless small_scalar_tuple_type?(elem_type)
-
-          next unless count = Adamas::LayoutContract.static_array_count(desc.name)
-          next unless count > 0_u64 && count <= UInt64::MAX // elem_type.size
+          next unless count <= UInt64::MAX // elem_type.size
 
           @mir_module.type_registry.create_type_with_id(
             mir_ref.id, TypeKind::Struct, desc.name, elem_type.size * count, elem_type.alignment
           )
         end
+      end
+
+      # This correction is intentionally narrower than primitive_tuple?: only
+      # direct primitive/enum tuples wider than a pointer word and within the
+      # existing bounded inline-tuple ABI are admitted. Nested tuple layouts and
+      # the established small-tuple carrier path remain untouched.
+      private def wide_direct_scalar_tuple_type?(tuple_type : Type) : Bool
+        return false unless tuple_type.kind.tuple?
+        return false unless tuple_type.size > pointer_word_bytes_u64
+        return false unless tuple_type.size <= Adamas::LayoutContract::INLINE_TUPLE_MAX_BYTES
+        return false unless elements = tuple_type.element_types
+        return false if elements.empty?
+        return false unless elements.all? { |element| (element.kind.primitive? || element.kind.enum?) && element.size > 0_u64 }
+
+        layout = Adamas::LayoutContract.tuple_slot_layout(elements)
+        tuple_type.size == layout.size && tuple_type.alignment == layout.align
       end
 
       private def refresh_container_element_types(type_descriptors : ::Array(Adamas::HIR::TypeDescriptor)) : Nil
@@ -4461,6 +4514,17 @@ module Adamas
         elem_name = type_name["StaticArray(".size...comma].strip
         elem_type = @mir_module.type_registry.get_by_name(elem_name)
         container_elem_storage_size_u64(elem_type) * count
+      end
+
+      private def static_array_storage_size_for_hir_type(type_ref : HIR::TypeRef) : UInt64?
+        mir_ref = convert_type(type_ref)
+        if @wide_scalar_tuple_static_arrays.includes?(mir_ref)
+          mir_type = @mir_module.type_registry.get(mir_ref) ||
+                     raise "wide scalar-tuple StaticArray has no MIR type: #{hir_type_name(type_ref)}"
+          return mir_type.size
+        end
+
+        static_array_storage_size_from_name(hir_type_name(type_ref))
       end
 
       # Create function stub with params and return type (no body)
@@ -5549,7 +5613,12 @@ module Adamas
         end
 
         # Create allocation with proper size
-        ptr = builder.alloc(strategy, mir_type_ref, alloc_size)
+        if @wide_scalar_tuple_static_arrays.includes?(mir_type_ref)
+          alloc_align = @mir_module.type_registry.get(mir_type_ref).not_nil!.alignment
+          ptr = builder.alloc(strategy, mir_type_ref, alloc_size, alloc_align)
+        else
+          ptr = builder.alloc(strategy, mir_type_ref, alloc_size)
+        end
 
         # Only class-field default lowering marks its tuple source for zeroing.
         # Generic tuple allocations (including out/uninitialized storage) retain
@@ -6510,12 +6579,11 @@ module Adamas
           struct_size = if is_lib
                           hir_type_lib_struct_size(field_hir_type)
                         elsif is_static_array
-                          # StaticArray registry entries are zero-sized Structs (see
-                          # static_array_storage_size_from_name), so the inline byte
-                          # count must be derived from the type name; otherwise the
-                          # memcopy below is skipped and the field slot wrongly stores
-                          # the source POINTER instead of the inline value bytes.
-                          static_array_storage_size_from_name(hir_type_name(field_hir_type))
+                          # Wide direct scalar-tuple StaticArrays have an exact
+                          # MIR geometry published after tuple registration. Other
+                          # StaticArray families keep their established name-based
+                          # storage calculation.
+                          static_array_storage_size_for_hir_type(field_hir_type)
                         else
                           hir_type_inline_size(field_hir_type).to_u64
                         end

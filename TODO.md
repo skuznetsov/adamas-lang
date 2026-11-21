@@ -29092,8 +29092,25 @@ changes. No stdlib edits.
   `1fd65ab2d5d0988fb0b6220c508b50e0ed0e3f21900a9df10cb2c9b97303472c`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (252.03s) and bundled 1.18.2 (312.47s). Neither run produces S2.
-- [ ] Compare wider or nested tuple layouts and addressable array storage
-  for element types outside the flat scalar tuple contract.
+- [x] Use the primitive size and alignment for Int128 and UInt128 tuple
+  members. Publish the same exact scalar tuple StaticArray geometry for MIR
+  addressable allocations and field copies within the inline tuple limit.
+  The prior compiler reports a 16-byte array where Crystal reports 32 bytes.
+  With only the HIR correction, LLVM still allocates 16 bytes and copies 32.
+- Crystal 1.22.3 and lazy and eager Adamas agree on exact sizes, relative
+  offsets, adjacent canaries, and both halves of the signed and unsigned
+  128-bit elements after a constructor field copy. The wide LLVM temporary
+  is 32 bytes with alignment 16 and the copy is 32 bytes. The type admission
+  regression retains all 62 Crystal rejection cases.
+- Fresh S1 → S2 at source seal
+  \`959f6a4be7af2e53fe466905b22c5b94b0afaad8f432e7c434ced19b6a0a3699\`
+  reaches the existing pending \`CLI#run_check\` result on installed 1.22.3
+  (201.64s) and bundled 1.18.2 (209.34s). Neither run produces S2.
+- [ ] Preserve reference instance alignment across allocation and ARC header
+  placement. The wide tuple fields have correct relative offsets but fail
+  the native 16-byte address-alignment assertion on the current S1.
+- [ ] Qualify nested Tuple and NamedTuple StaticArray layouts and runtime
+  copies outside the direct scalar tuple contract.
 
 ### Braced tuple type names (2026-11-20)
 
