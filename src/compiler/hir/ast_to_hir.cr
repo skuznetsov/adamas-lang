@@ -100494,8 +100494,12 @@ module Adamas::HIR
     end
 
     private def instance_size_for_type_name(source : String, owner : String?, node : Adamas::Compiler::Frontend::Node) : Int64
-      validate_source_type_annotation!(source, owner, node, use: SourceTypeAnnotationUse::LayoutOperand)
-      operand = strip_fully_grouped_type_name(source.strip)
+      # Type-argument splats are source syntax, not nominal type names. Expand
+      # them here, before source admission and type materialization, so the
+      # validator and the allocator see the same concrete argument sequence.
+      expanded_source = expand_instance_layout_type_splats(source, owner, node)
+      validate_source_type_annotation!(expanded_source, owner, node, use: SourceTypeAnnotationUse::LayoutOperand)
+      operand = strip_fully_grouped_type_name(expanded_source.strip)
       name = if (binding = @type_param_map[operand]?) && binding != operand
                root_anchored_canonical_type_name(binding)
              else
@@ -100546,6 +100550,133 @@ module Adamas::HIR
         return 4_i64 if (base == "Array" || base == "Hash") && !@generic_templates.has_key?(base)
         raise LoweringError.new("instance_sizeof can only be used with a class, but #{name} has no class instance layout", node)
       end
+    end
+
+    private def expand_instance_layout_type_splats(
+      source_name : String,
+      owner_name : String?,
+      node : Adamas::Compiler::Frontend::Node,
+      depth : Int32 = 0,
+    ) : String
+      return source_name unless source_name.includes?('*')
+      if depth > 64
+        raise LoweringError.new("recursive instance_sizeof type splat #{source_name}", node)
+      end
+
+      name = normalize_tuple_literal_type_name(strip_fully_grouped_type_name(source_name.strip))
+      if sugar = static_array_sugar_type_name(name)
+        expanded = expand_instance_layout_type_splats(sugar, owner_name, node, depth + 1)
+        return expanded == sugar ? source_name : expanded
+      end
+
+      union_members = split_union_type_name(name)
+      if union_members.size > 1
+        expanded_members = union_members.map do |member|
+          expand_instance_layout_type_splats(member, owner_name, node, depth + 1)
+        end
+        return expanded_members == union_members ? source_name : expanded_members.join(" | ")
+      end
+
+      {".metaclass", ".class", "?", "*"}.each do |suffix|
+        next unless name.ends_with?(suffix)
+        base = name.byte_slice(0, name.bytesize - suffix.bytesize)
+        expanded = expand_instance_layout_type_splats(base, owner_name, node, depth + 1)
+        return source_name if expanded == base
+        expanded = "(#{expanded})" if has_top_level_union_separator?(expanded)
+        return "#{expanded}#{suffix}"
+      end
+
+      generic = split_generic_base_and_args(name) || return source_name
+      changed = false
+      expanded_arguments = [] of String
+      split_generic_type_args(generic.args).each do |raw_argument|
+        argument = raw_argument.strip
+        if argument.starts_with?("*")
+          splat_operand = strip_fully_grouped_type_name(argument.byte_slice(1, argument.bytesize - 1).strip)
+          expanded_operand = expand_instance_layout_type_splats(splat_operand, owner_name, node, depth + 1)
+          splat_arguments = instance_layout_tuple_splat_arguments(expanded_operand, owner_name, node)
+          expanded_arguments.concat(splat_arguments)
+          changed = true
+        elsif generic.base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
+          expanded_value = expand_instance_layout_type_splats(entry[1], owner_name, node, depth + 1)
+          expanded_arguments << (expanded_value == entry[1] ? argument : "#{entry[0]}: #{expanded_value}")
+          changed ||= expanded_value != entry[1]
+        else
+          expanded = expand_instance_layout_type_splats(argument, owner_name, node, depth + 1)
+          expanded_arguments << expanded
+          changed ||= expanded != argument
+        end
+      end
+      changed ? "#{generic.base}(#{expanded_arguments.join(", ")})" : source_name
+    end
+
+    private def instance_layout_tuple_splat_arguments(
+      source_name : String,
+      owner_name : String?,
+      node : Adamas::Compiler::Frontend::Node,
+    ) : Array(String)
+      operand = strip_fully_grouped_type_name(source_name.strip)
+      if simple_identifier_token?(operand)
+        if tuple_list = instance_layout_type_param_binding("#{operand}__tuple")
+          # Variadic bindings already own an ordered list of canonical
+          # arguments, including kinds that share a carrier such as metaclasses.
+          return with_canonical_type_scope do
+            split_generic_type_args(tuple_list).map do |element|
+              validate_source_type_annotation!(element, nil, node, use: SourceTypeAnnotationUse::GenericArgument)
+              root_anchored_canonical_type_name(element)
+            end
+          end
+        end
+
+        if binding = instance_layout_type_param_binding(operand)
+          return with_canonical_type_scope do
+            validate_source_type_annotation!(binding, nil, node, use: SourceTypeAnnotationUse::GenericArgument)
+            tuple_type = type_ref_for_name(root_anchored_canonical_type_name(binding))
+            instance_layout_tuple_element_names(tuple_type, source_name, node)
+          end
+        end
+      end
+
+      # Source aliases and lexical/root ownership must be resolved only after
+      # the original operand has been admitted in its declaration context.
+      validate_source_type_annotation!(operand, owner_name, node, use: SourceTypeAnnotationUse::GenericArgument)
+      resolved_operand = resolve_instance_layout_generic_aliases(operand, owner_name, node)
+      tuple_type = annotation_type_ref(resolved_operand, owner_name)
+      instance_layout_tuple_element_names(tuple_type, source_name, node)
+    end
+
+    private def instance_layout_tuple_element_names(
+      tuple_type : TypeRef,
+      source_name : String,
+      node : Adamas::Compiler::Frontend::Node,
+    ) : Array(String)
+      descriptor = @module.get_type_descriptor(tuple_type)
+      if descriptor && descriptor.kind.tuple?
+        if tuple = split_generic_base_and_args(descriptor.name)
+          if tuple.base == "Tuple"
+            # The Tuple identity retains argument order, Void, and metaclass
+            # kinds. Materialization must use that identity rather than its
+            # list of runtime carriers.
+            elements = split_generic_type_args(tuple.args)
+            return elements.map { |element| root_anchored_canonical_type_name(element) }
+          end
+        end
+      end
+
+      actual = generic_param_type_name_from_ref(tuple_type)
+      raise LoweringError.new("splat must be a Tuple, not #{actual} (from #{source_name})", node)
+    end
+
+    private def instance_layout_type_param_binding(name : String) : String?
+      if binding = @type_param_map[name]?
+        return binding unless binding == name
+      end
+      if bindings = current_class_type_param_map
+        if binding = bindings[name]?
+          return binding unless binding == name
+        end
+      end
+      nil
     end
 
     private def resolve_instance_layout_generic_aliases(

@@ -29226,9 +29226,18 @@ changes. No stdlib edits.
   `07ac30f2d84d40c57feb5a5955f763ca3492969c2f4ec58c1f91892c855b46dd`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (235.18s) and bundled 1.18.2 (237.09s). Neither run produces S2.
-- [ ] Expand source type splats before checking application arity and
-  retain Proc notation grouping. Crystal accepts
-  `Hash(*Tuple(Int32, UInt8))` as a layout operand.
+- [x] Expand direct source type splats before checking application arity.
+  Preserve Tuple argument order, bottom and metaclass identities, lexical
+  aliases, and variadic class bindings through layout materialization.
+  Crystal 1.22.3 and fresh S1 agree on the exact sizes and 60 invalid
+  operands in lazy and eager HIR, including nested Proc notation.
+- Fresh S1 → S2 at source seal
+  `5b900047177b8e62fca0ad45cdfb5efd265a42dfd571ebed6b1506842bfc60fb`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (198.55s) and bundled 1.18.2 (202.39s). Neither run produces S2.
+- [ ] Carry one checked target from alias declaration admission into
+  instance layout. Crystal checks fixed application arity in an alias
+  declaration before expanding its splats.
 - [ ] Check metaclass arguments and constructor visibility in unevaluated
   type expressions. Native storage for addressable Proc slots remains
   a separate layout dependency.

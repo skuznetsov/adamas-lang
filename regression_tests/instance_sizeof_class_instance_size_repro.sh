@@ -237,6 +237,8 @@ alias BoxTemplateChain = BoxTemplate
 alias LayoutArrayTemplate = Array
 alias LayoutArrayTemplateChain = LayoutArrayTemplate
 alias AppliedLayoutArray = Array(Int32)
+alias LayoutSplatTuple = Tuple(Int32, UInt8)
+alias LayoutSplatTupleTemplate = Tuple
 alias WideAlias = Wide
 alias WideClass = Wide.class
 alias Word = Int32
@@ -289,6 +291,44 @@ module LayoutGenericScope
   end
 end
 
+module LayoutSplatScope
+  class LayoutSplatTuple
+  end
+
+  def self.rooted_bytes
+    instance_sizeof(::Hash(*::LayoutSplatTuple))
+  end
+
+  def self.shadowed_bytes
+    instance_sizeof(::Hash(*LayoutSplatTuple))
+  end
+end
+
+class LayoutSplatPair(A, B)
+  @value : A
+
+  def initialize(@value : A)
+  end
+end
+
+module LayoutSplatDeclaration
+  alias Element = Int64
+
+  module Nested
+    alias TupleArgs = Tuple(Element, UInt8)
+  end
+
+  alias Args = Nested::TupleArgs
+end
+
+module LayoutSplatUse
+  alias Element = UInt8
+
+  def self.bytes
+    instance_sizeof(::LayoutSplatPair(*::LayoutSplatDeclaration::Args))
+  end
+end
+
 class LayoutFormalOwner(T)
   class Hash(Only)
     @wide : Int64 = 0_i64
@@ -296,6 +336,10 @@ class LayoutFormalOwner(T)
 
   def self.bytes
     instance_sizeof((T))
+  end
+
+  def self.splatted_bytes
+    instance_sizeof(::Hash(*T))
   end
 end
 
@@ -346,6 +390,19 @@ LibC.exit(74) unless instance_sizeof(LayoutArrayTemplateChain(UInt8)) == instanc
 LibC.exit(75) unless instance_sizeof(Box(LayoutArrayTemplateChain(UInt8))) == instance_sizeof(Box(Array(UInt8)))
 LibC.exit(76) unless LayoutGenericScope.local_array_template_bytes == LayoutGenericScope.local_array_bytes
 LibC.exit(77) unless LayoutGenericScope.root_array_template_bytes == LayoutGenericScope.root_array_bytes
+LibC.exit(78) unless instance_sizeof(::Hash(*Tuple(Int32, UInt8))) == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(79) unless instance_sizeof(::Hash(*(Tuple(Int32, UInt8)))) == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(80) unless instance_sizeof(::Hash(*LayoutSplatTuple)) == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(81) unless instance_sizeof(::Hash(*LayoutSplatTupleTemplate(Int32, UInt8))) == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(82) unless LayoutFormalOwner(Tuple(Int32, UInt8)).splatted_bytes == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(83) unless LayoutSplatScope.rooted_bytes == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(84) unless instance_sizeof(::Hash(*Tuple(Void, UInt8))) == instance_sizeof(::Hash(Void, UInt8))
+LibC.exit(85) unless instance_sizeof(::Hash(*Tuple(), Int32, UInt8)) == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(86) unless instance_sizeof(::Hash(*Tuple(*Tuple(Int32), UInt8))) == instance_sizeof(::Hash(Int32, UInt8))
+LibC.exit(87) unless instance_sizeof(LayoutSplatPair(*{Int64, UInt8})) == 16
+LibC.exit(88) unless instance_sizeof(LayoutSplatPair(*{UInt8, Int64})) == 8
+LibC.exit(89) unless LayoutSplatUse.bytes == 16
+LibC.exit(90) unless instance_sizeof(Box((-> LayoutSplatPair(*{Int64, UInt8})))) == instance_sizeof(Box(Proc(LayoutSplatPair(Int64, UInt8))))
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24
@@ -516,12 +573,20 @@ reject nested_reference_union 'LibC.exit(instance_sizeof(Box(Reference | Child))
 wrong_arity='wrong number of type vars'
 reject extra_array_argument 'LibC.exit(instance_sizeof(Array(Int32, UInt8)))' "$wrong_arity"
 reject missing_hash_argument 'LibC.exit(instance_sizeof(Hash(Int32)))' "$wrong_arity"
+reject splat_underflow 'LibC.exit(instance_sizeof(::Hash(*Tuple(Int32))))' "$wrong_arity"
+reject splat_overflow 'LibC.exit(instance_sizeof(::Hash(*Tuple(Int32, UInt8), Bool)))' "$wrong_arity"
+reject splat_array_overflow 'LibC.exit(instance_sizeof(Array(*Tuple(Int32, UInt8))))' "$wrong_arity"
+reject braced_splat_underflow 'LibC.exit(instance_sizeof(LayoutSplatPair(*{Int64})))' "$wrong_arity"
 reject rooted_array_arity 'LibC.exit(LayoutGenericScope.invalid_root_array_bytes)' "$wrong_arity"
 reject alias_template_arity 'LibC.exit(instance_sizeof(BoxTemplateChain(Int32, UInt8)))' "$wrong_arity"
 reject nongeneric_application 'LibC.exit(instance_sizeof(String(Int32)))' "$wrong_arity|not a generic type"
 reject applied_alias_arguments 'LibC.exit(instance_sizeof(ColdBox(UInt8)))' 'already applied type alias|not a generic type'
 reject applied_array_alias_arguments 'LibC.exit(instance_sizeof(AppliedLayoutArray(UInt8)))' 'already applied type alias|not a generic type'
 reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
+reject splat_non_tuple 'LibC.exit(instance_sizeof(::Hash(*Int32, UInt8)))' 'splat must be a Tuple'
+reject splat_unknown_child 'LibC.exit(instance_sizeof(::Hash(*Tuple(MissingLayoutSplatType, UInt8))))' 'undefined constant'
+reject splat_non_tuple_bound 'LibC.exit(LayoutFormalOwner(Int32).splatted_bytes)' 'splat must be a Tuple'
+reject splat_shadowed_alias 'LibC.exit(LayoutSplatScope.shadowed_bytes)' 'splat must be a Tuple'
 reject value_operand 'LibC.exit(instance_sizeof(local))' "$syntax"
 reject empty_operand 'LibC.exit(instance_sizeof())' "$syntax"
 reject extra_operand 'LibC.exit(instance_sizeof(Tiny, Child))' "$syntax"
