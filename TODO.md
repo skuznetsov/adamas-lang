@@ -29289,9 +29289,18 @@ changes. No stdlib edits.
   `14c4bf5009445dc316489f6d01ed3fcf1c237d6f648200e3f6cce10f64b2f8ba`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (200.12s) and bundled 1.18.2 (207.07s). Neither run produces S2.
-- [ ] Retain the source kind of floating-point generic arguments. Crystal
-  accepts a fieldless `Box(3.5)` as an instance layout operand, while the
-  existing Adamas resolver reports `undefined constant 3.5`.
+- [x] Preserve the kind and value of floating-point generic arguments in the
+  instance-layout resolver and source restrictions. Resolve named constants
+  under the selected lexical declaration. Keep numeric values distinct from
+  types and check the type-only positions of Tuple, Union, Proc and StaticArray.
+- Crystal 1.22.3 and fresh S1 in lazy and eager HIR agree on fieldless and
+  nested layout sizes, overloaded value restrictions, explicit free variables
+  and 20 rejections. The exact restriction checks include neighboring Float32
+  spellings that round to the same runtime value.
+- Fresh S1 → S2 at source seal
+  `83876bd4a320e0bb361517d7e16c5f78f21f0736afdbc991ce565d773784c65f`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (204.54s) and bundled 1.18.2 (207.13s). Neither run produces S2.
 
 ### Fixed generic arity in instance layout operands (2026-11-21)
 

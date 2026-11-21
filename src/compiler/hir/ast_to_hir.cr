@@ -16183,7 +16183,9 @@ module Adamas::HIR
       when "false"
         Adamas::Compiler::Semantic::MacroBoolValue.new(false)
       else
-        if value = rhs.to_i64?(underscore: true, prefix: true, leading_zero_is_octal: true)
+        if literal = source_float_literal(rhs)
+          literal
+        elsif value = rhs.to_i64?(underscore: true, prefix: true, leading_zero_is_octal: true)
           Adamas::Compiler::Semantic::MacroNumberValue.new(value)
         else
           nil
@@ -16301,7 +16303,11 @@ module Adamas::HIR
       if literal = constant_literal_value_for_name(name)
         case literal
         when Adamas::Compiler::Semantic::MacroNumberValue
-          return literal.value.to_i64
+          # Integer-only callers must not silently truncate a float value.
+          # The lexer can preserve an explicit float kind even when the
+          # spelling's payload happens to fit in Int64 (for example 1_f32).
+          return nil if literal.number_kind == "f32" || literal.number_kind == "f64"
+          return literal.value.as?(Int64)
         end
       end
       # Try enum values too (e.g., Errno::ENOENT referencing another enum)
@@ -22857,6 +22863,8 @@ module Adamas::HIR
           nested_numeric_generic_restriction_compatible?(variant, actual_name)
         end
       end
+      float_match = source_float_generic_value_match?(actual_name, declared_name)
+      return float_match unless float_match.nil?
       primitive_match = primitive_is_a_hierarchy?(actual_name, declared_name)
       return primitive_match unless primitive_match.nil?
 
@@ -44344,7 +44352,8 @@ module Adamas::HIR
       numeric_formal_used = @type_param_map.any? do |formal, actual|
         actual != formal &&
           contains_type_param_token?(source_name, formal) &&
-          (source_integer_type_argument?(actual) || !numeric_constant_type_arg(actual).nil?)
+          (source_integer_type_argument?(actual) || !float_numeric_type_argument(actual).nil? ||
+           !numeric_constant_type_arg(actual).nil?)
       end
       return unless may_contain_integer_literal || numeric_formal_used
 
@@ -44353,10 +44362,30 @@ module Adamas::HIR
 
     private def source_integer_type_argument?(name : String) : Bool
       return false if name.empty?
-      digit_index = name.byte_at(0) == 45_u8 ? 1 : 0
+      digit_index = name.byte_at(0) == '-'.ord ? 1 : 0
       return false if digit_index == name.bytesize
       byte = name.byte_at(digit_index)
-      byte >= 48_u8 && byte <= 57_u8 && value_literal_name?(name)
+      byte >= '0'.ord && byte <= '9'.ord && integer_value_literal_name?(name)
+    end
+
+    private def float_numeric_type_argument(name : String, depth : Int32 = 0) : String?
+      return nil if depth > 64
+      source = strip_fully_grouped_type_name(name.strip)
+
+      if mapped = @type_param_map[source]?
+        unless mapped == source
+          return canonical_float_value_argument(mapped) ||
+                 float_numeric_type_argument(mapped, depth + 1)
+        end
+      end
+
+      if value = canonical_float_value_argument(source)
+        return value
+      end
+      if numeric = numeric_constant_type_arg(source)
+        return canonical_float_value_argument(numeric)
+      end
+      nil
     end
 
     private def validate_numeric_field_type_position!(
@@ -44372,9 +44401,13 @@ module Adamas::HIR
       return if typeof_type_expression?(name)
 
       if (binding = @type_param_map[name]?) && binding != name
-        number = source_integer_type_argument?(binding) ? binding : numeric_constant_type_arg(binding)
+        number = if source_integer_type_argument?(binding)
+                   binding
+                 else
+                   float_numeric_type_argument(binding) || numeric_constant_type_arg(binding)
+                 end
       else
-        number = source_integer_type_argument?(name) ? name : nil
+        number = source_integer_type_argument?(name) ? name : float_numeric_type_argument(name)
       end
       if number
         raise LoweringError.new("expected type, not numeric argument #{number}", node) unless allows_value
@@ -65283,7 +65316,7 @@ module Adamas::HIR
     private def source_generic_argument_matches?(actual : String, restriction : String) : Bool?
       actual = resolve_type_alias_chain(actual.strip.lchop("::"), preserve_abstract_int: true)
       restriction = resolve_type_alias_chain(restriction.strip.lchop("::"), preserve_abstract_int: true)
-      return true if actual == restriction || restriction == "_" || restriction == "Object" || unresolved_type_param_annotation?(restriction)
+      return true if actual == restriction || restriction == "_"
       if members = source_restriction_union_members(actual)
         undecided = false
         members.each do |part|
@@ -65302,6 +65335,13 @@ module Adamas::HIR
         end
         return undecided ? nil : false
       end
+      float_match = source_float_generic_value_match?(actual, restriction)
+      unless float_match.nil?
+        return true if unresolved_type_param_annotation?(restriction) &&
+                       !resolve_expression_path_item(restriction)
+        return float_match
+      end
+      return true if restriction == "Object" || unresolved_type_param_annotation?(restriction)
       match = source_generic_restriction_match?(actual, restriction)
       return match unless match.nil?
       actual_generic = split_generic_base_and_args(actual)
@@ -74593,16 +74633,20 @@ module Adamas::HIR
       end
 
       if runtime_deferred
-        @constant_literal_values.delete(full_name)
+        if removed = @constant_literal_values.delete(full_name)
+          invalidate_float_generic_constant_lookup(removed)
+        end
       elsif !@constant_literal_values.has_key?(full_name)
         if literal = constant_literal_value_from_expr(value_id, arena, owner_name)
           trace_constant_literal_write("record_insert", full_name, owner_name, literal)
           @constant_literal_values[full_name] = literal
+          invalidate_float_generic_constant_lookup(literal)
         elsif constant_value_is_offsetof?(value_id, arena)
           @pending_offsetof_constants << {full_name, value_id, arena, owner_name}
         elsif source_node && (literal = constant_literal_value_from_source(source_node, arena, owner_name))
           trace_constant_literal_write("record_source_insert", full_name, owner_name, literal)
           @constant_literal_values[full_name] = literal
+          invalidate_float_generic_constant_lookup(literal)
         else
           # The value could not be folded now. When it references another constant
           # that is not yet registered (a forward/cross-file alias such as
@@ -75083,6 +75127,17 @@ module Adamas::HIR
       name.strip.starts_with?("::") ? root_anchored_canonical_type_name(resolved) : resolved
     end
 
+    private def resolve_source_generic_argument_in_context(name : String) : String
+      return @current_class || name if name == "self"
+      unless @type_param_map.has_key?(name)
+        if value = source_float_constant_argument_in_context(name)
+          return value
+        end
+        return name if type_param_like?(name) && short_type_param_name?(name)
+      end
+      resolve_composite_type_argument_in_context(name)
+    end
+
     # A NamedTuple field is key/value syntax in every context. Resolve only
     # its type value, including lexical aliases, self and rooted union members.
     private def resolve_named_tuple_type_name_in_context(name : String) : String?
@@ -75147,11 +75202,7 @@ module Adamas::HIR
             if arg.starts_with?(':') && !arg.starts_with?("::")
               arg = arg.size > 1 ? arg[1..] : ""
             end
-            if arg == "self"
-              @current_class || arg
-            else
-              resolve_composite_type_argument_in_context(arg)
-            end
+            resolve_source_generic_argument_in_context(arg)
           end.join(", ")
           return "#{info.base}(#{resolved_args})"
         end
@@ -75215,11 +75266,7 @@ module Adamas::HIR
             if arg.starts_with?(':') && !arg.starts_with?("::")
               arg = arg.size > 1 ? arg[1..] : ""
             end
-            if type_param_like?(arg) && short_type_param_name?(arg) && !@type_param_map.has_key?(arg)
-              normalize_tuple_literal_type_name(arg)
-            else
-              normalize_tuple_literal_type_name(resolve_composite_type_argument_in_context(arg))
-            end
+            normalize_tuple_literal_type_name(resolve_source_generic_argument_in_context(arg))
           end.join(", ")
           return resolved_base == info.base && resolved_args == info.args ? name : "#{resolved_base}(#{resolved_args})"
         end
@@ -75284,11 +75331,7 @@ module Adamas::HIR
             if arg.starts_with?(':') && !arg.starts_with?("::")
               arg = arg.size > 1 ? arg[1..] : ""
             end
-            if arg == "self"
-              @current_class || arg
-            else
-              resolve_composite_type_argument_in_context(arg)
-            end
+            resolve_source_generic_argument_in_context(arg)
           end.join(", ")
           resolved = "#{info.base}(#{resolved_args})"
           resolved_type_name_cache_set(name, resolved)
@@ -75444,13 +75487,7 @@ module Adamas::HIR
             if arg.starts_with?(':') && !arg.starts_with?("::")
               arg = arg.size > 1 ? arg[1..] : ""
             end
-            # Preserve short unbound type params in generic args (T/U/V) so they
-            # don't get namespace-qualified into fake nested classes.
-            if type_param_like?(arg) && short_type_param_name?(arg) && !@type_param_map.has_key?(arg)
-              normalize_tuple_literal_type_name(arg)
-            else
-              normalize_tuple_literal_type_name(resolve_composite_type_argument_in_context(arg))
-            end
+            normalize_tuple_literal_type_name(resolve_source_generic_argument_in_context(arg))
           end.join(", ")
           resolved = resolved_base == info.base && resolved_args == info.args ? name : "#{resolved_base}(#{resolved_args})"
           resolved_type_name_cache_set(name, resolved)
@@ -78091,7 +78128,88 @@ module Adamas::HIR
 
     private def value_literal_name?(name : String) : Bool
       return true if name == "true" || name == "false"
+      integer_value_literal_name?(name) || !source_float_literal(name).nil?
+    end
+
+    private def integer_value_literal_name?(name : String) : Bool
       name.matches?(/\A-?(0x[0-9A-Fa-f_]+|0b[01_]+|0o[0-7_]+|[0-9_]+)(_[iu](8|16|32|64|128))?\z/)
+    end
+
+    # Float generic arguments are NumberLiteral values, not source types. Keep
+    # their kind in the canonical spelling so Float32, Float64, and integer
+    # arguments remain different generic identities.
+    private def canonical_float_value_argument(name : String) : String?
+      literal = source_float_literal(name) || return nil
+      canonical_float_value_argument(literal)
+    end
+
+    private def source_float_generic_value_match?(actual : String, restriction : String) : Bool?
+      actual_value = canonical_float_value_argument(actual)
+      restriction_value = canonical_float_value_argument(restriction)
+      return nil unless actual_value || restriction_value
+      actual_value == restriction_value
+    end
+
+    # Bind a value restriction while the declaration's namespace is live.
+    # A nearer type shadows an outer constant with the same name.
+    private def source_float_constant_argument_in_context(name : String) : String?
+      return nil if name.empty? || @constant_literal_values.empty?
+      return nil unless ascii_upper_alpha?(name.byte_at(0)) || name.starts_with?("::")
+      return nil if name.includes?('(') || name.includes?(' ') || name.includes?('|')
+      return nil if enclosing_generic_declares_type_param?(name)
+
+      selected = resolve_expression_path_item(name) || return nil
+      literal = constant_literal_value_for_name(selected)
+      canonical_float_value_argument(literal) if literal.is_a?(Adamas::Compiler::Semantic::MacroNumberValue)
+    end
+
+    private def invalidate_float_generic_constant_lookup(literal : Adamas::Compiler::Semantic::MacroValue) : Nil
+      if literal.is_a?(Adamas::Compiler::Semantic::MacroNumberValue) &&
+         (literal.number_kind == "f32" || literal.number_kind == "f64")
+        bump_resolved_type_name_cache_epoch
+      end
+    end
+
+    private def source_float_literal(name : String) : Adamas::Compiler::Semantic::MacroNumberValue?
+      source = strip_fully_grouped_type_name(name)
+      return nil if source.empty?
+      first = source.byte_at(0)
+      digit_index = first == '-'.ord || first == '+'.ord ? 1 : 0
+      return nil if digit_index == source.bytesize
+      digit = source.byte_at(digit_index)
+      return nil unless digit >= '0'.ord && digit <= '9'.ord
+
+      unless source.includes?('.') || source.includes?('e') || source.includes?('E') ||
+             source.ends_with?("f32") || source.ends_with?("f64")
+        return nil
+      end
+      # Check the unsigned spelling as one contiguous token. A scan that
+      # skips trivia or multiple unary signs can admit text strtod cannot read.
+      diagnostics = [] of Adamas::Compiler::Frontend::Diagnostic
+      lexer = Adamas::Compiler::Frontend::Lexer.new(source.byte_slice(digit_index), diagnostics: diagnostics)
+      token = lexer.next_token
+      return nil unless token.kind == Adamas::Compiler::Frontend::Token::Kind::Number
+      return nil unless lexer.next_token.kind == Adamas::Compiler::Frontend::Token::Kind::EOF && diagnostics.empty?
+      kind = token.number_kind
+      return nil unless kind && (kind.f32? || kind.f64?)
+      # The source token remains a valid generic value even when it is too
+      # large or small for strict String#to_f64? conversion.
+      number = Adamas::Compiler::Frontend::NumberNode.new(Adamas::Compiler::Frontend::Span.zero, source.to_slice, kind)
+      Adamas::Compiler::Semantic::MacroNumberValue.new(number.parsed_float, source)
+    end
+
+    private def canonical_float_value_argument(value : Adamas::Compiler::Semantic::MacroNumberValue) : String?
+      suffix = case value.number_kind
+               when "f32" then "f32"
+               when "f64" then "f64"
+               else return nil
+               end
+      number = value.to_f
+      # Retain an overflowing literal as valid numeric syntax. The display
+      # spelling "Infinity" would be mistaken for a type on the next lookup.
+      return value.source_literal unless number.finite?
+      number = 0.0 if number == 0.0
+      "#{number}_#{suffix}"
     end
 
     private def type_param_like?(name : String) : Bool
@@ -97294,9 +97412,13 @@ module Adamas::HIR
         inner = macro_value_for_expr(expr_node.operand)
         if inner && inner.is_a?(Adamas::Compiler::Semantic::MacroNumberValue)
           if unary_operator_matches?(expr_node, '-')
-            raw = inner.value
-            negated = raw.is_a?(Int64) ? (raw == Int64::MIN ? raw : -raw) : -(raw.as(Float64))
-            Adamas::Compiler::Semantic::MacroNumberValue.new(negated)
+            if inner.number_kind == "f32" || inner.number_kind == "f64"
+              inner.unary_operation("-")
+            else
+              raw = inner.value
+              negated = raw.is_a?(Int64) ? (raw == Int64::MIN ? raw : -raw) : -(raw.as(Float64))
+              Adamas::Compiler::Semantic::MacroNumberValue.new(negated)
+            end
           elsif unary_operator_matches?(expr_node, '~')
             raw = inner.value
             if raw.is_a?(Int64)
@@ -162470,6 +162592,7 @@ module Adamas::HIR
         # Proc(...) and arrow signatures are alternate spellings of the Proc
         # generic type; validate its source base as well as every input/result.
         validate_source_type_annotation!("Proc", owner_name, node, depth + 1, use: operand_use)
+        validate_source_layout_generic_arity!("Proc", proc_arguments, owner_name, node, depth + 1) unless use.identity?
         proc_arguments.each do |argument|
           validate_source_type_annotation!(argument, owner_name, node, depth + 1, use: argument_use)
         end
@@ -162622,6 +162745,50 @@ module Adamas::HIR
         # Variadic, special-syntax, and unresolved identities do not have a
         # fixed source arity that this check can safely impose.
       end
+
+      if info.name == "StaticArray" && (size = arguments[1]?)
+        if value = float_numeric_type_argument(size)
+          raise LoweringError.new(
+            "can't instantiate StaticArray(T, N) with N = #{value} (N must be an integer)",
+            node,
+          )
+        end
+      end
+
+      # These builtin constructors take types in every argument position.
+      # Resolve the source base first so aliases to Tuple/Proc/Union receive
+      # the same rule, while a user-defined nested type with one of those names
+      # keeps its own generic argument semantics. StaticArray's second slot is
+      # a value count; only its element slot is type-only here.
+      type_only_count = case info.name
+                        when "Tuple", "Proc", "Union" then arguments.size
+                        when "StaticArray"            then 1
+                        else 0
+                        end
+      arguments.each_with_index do |argument, index|
+        break if index >= type_only_count
+        if value = source_layout_numeric_type_argument(argument)
+          raise LoweringError.new("argument to #{info.name} must be a type, not #{value}", node)
+        end
+      end
+    end
+
+    private def source_layout_numeric_type_argument(name : String, depth : Int32 = 0) : String?
+      return nil if depth > 64
+      source = strip_fully_grouped_type_name(name.strip)
+      return nil if source.empty?
+
+      if mapped = @type_param_map[source]?
+        unless mapped == source
+          return source_layout_numeric_type_argument(mapped, depth + 1)
+        end
+      end
+
+      if value = float_numeric_type_argument(source)
+        return value
+      end
+      return source if source_integer_type_argument?(source)
+      numeric_constant_type_arg(source)
     end
 
     private def source_layout_generic_arity_info(
@@ -169243,7 +169410,7 @@ module Adamas::HIR
     private def generic_type_arg_constant_value(arg_name : String) : String?
       return nil if @type_param_map.has_key?(arg_name)
       return nil if enclosing_generic_declares_type_param?(arg_name)
-      numeric_constant_type_arg(arg_name)
+      canonical_float_value_argument(arg_name) || numeric_constant_type_arg(arg_name)
     end
 
     private def enclosing_generic_declares_type_param?(param : String) : Bool
@@ -169266,6 +169433,13 @@ module Adamas::HIR
       return nil if param.includes?('(') || param.includes?(' ') || param.includes?('|')
       full_name = resolve_constant_name_in_context(param)
       return nil unless full_name
+      literal = constant_literal_value_for_name(full_name)
+      if literal.is_a?(Adamas::Compiler::Semantic::MacroNumberValue)
+        if literal.number_kind == "f32" || literal.number_kind == "f64"
+          return source_float_constant_argument_in_context(param)
+        end
+        return literal.value.as?(Int64).try(&.to_s)
+      end
       value = resolve_constant_to_i64(full_name)
       return nil unless value
       value.to_s
@@ -169305,6 +169479,9 @@ module Adamas::HIR
                          resolve_type_alias_chain(param)
                        end
       param = alias_resolved if alias_resolved != param
+      if value = canonical_float_value_argument(param)
+        return value
+      end
       # Checked before the short-type-param skip: a one-letter constant such as
       # `N = 5` in `UInt8[N]` is still a constant unless the enclosing generic
       # declares N as its own type parameter.
@@ -170902,7 +171079,7 @@ module Adamas::HIR
       names = [] of String
       source_params.each_with_index do |source, index|
         if value_literal_name?(source)
-          names << source
+          names << (canonical_float_value_argument(source) || source)
           next
         end
         type = type_params[index]
