@@ -2,6 +2,7 @@
 # A satisfied virtual demand must survive later owner-layout invalidation.
 # The unmodified prelude exercises this through ExecutionContext#stack_pool
 # while starting its default Parallel scheduler, before user code runs.
+# Late dispatch must also avoid adding a body demand for a cold IO subclass.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -36,7 +37,14 @@ puts stable_pool(Fiber::ExecutionContext.default)
 CRYSTAL
 printf 'true\n' >"$WORK_DIR/context.expected"
 
-for name in hello context; do
+cat >"$WORK_DIR/closed_descriptor.cr" <<'CRYSTAL'
+descriptor = IO::FileDescriptor.new(closed: true)
+LibC.exit(1) unless descriptor.closed?
+LibC.exit(0)
+CRYSTAL
+: >"$WORK_DIR/closed_descriptor.expected"
+
+for name in hello context closed_descriptor; do
   for stage in original candidate; do
     if [[ "$stage" == original ]]; then
       env CRYSTAL_CACHE_DIR="$WORK_DIR/cache" "$SAFE_RUNNER" "$ORIGINAL" 120 4096 \
@@ -58,7 +66,7 @@ for name in hello context; do
       exit 1
     }
     diff -u "$WORK_DIR/$name.expected" "$WORK_DIR/$stage.$name.stdout"
-    echo "PASS[$stage/$name]: prelude startup and virtual getter"
+    echo "PASS[$stage/$name]: prelude and virtual dispatch"
   done
   diff -u "$WORK_DIR/original.$name.stdout" "$WORK_DIR/candidate.$name.stdout"
 done

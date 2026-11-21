@@ -4180,9 +4180,9 @@ module Adamas::HIR
       # that are not yet proven live. Once a class becomes live, replay the
       # already-recorded ancestor targets so its concrete wrappers appear on
       # demand instead of materializing every sibling under Object/Reference.
-      if @lazy_rta_active && @class_info.has_key?(type_name)
+      if @live_types_initialized && @class_info.has_key?(type_name)
         replay_virtual_targets_for_registered_class(type_name)
-      elsif @lazy_rta_active && @class_info.has_key?(base)
+      elsif @live_types_initialized && @class_info.has_key?(base)
         replay_virtual_targets_for_registered_class(base)
       end
 
@@ -12869,15 +12869,13 @@ module Adamas::HIR
         STDERR.puts "[VIRTUAL_TARGET] record parent=#{parent_name} method=#{method_name} args=[#{type_ids}] block=#{has_block ? 1 : 0} splat=#{has_splat ? 1 : 0} source_facts=#{source_argument_facts_shape_key(source_argument_facts)} current=#{current}"
       end
 
-      # If descendants are already known, lower the recorded target for them
-      # immediately. For broad roots, only do this while lazy RTA can filter to
-      # live owners; otherwise late repair/force-lower paths replay Object or
-      # Reference targets across every generic helper seen by the compiler.
-      unless broad_virtual_target_root?(parent_name) && !@lazy_rta_active
+      # After RTA starts, the recorded target waits for each descendant's
+      # liveness even between pending passes. Broad roots also need liveness
+      # before entering their descendant graph.
+      live_only = @live_types_initialized
+      unless broad_virtual_target_root?(parent_name) && !live_only
         collect_subclasses_cached(parent_name).each do |child_name|
-          if @lazy_rta_active
-            next unless rta_live_owner?(child_name)
-          end
+          next if live_only && !rta_live_owner?(child_name)
           lower_virtual_targets_for_child(child_name, parent_name)
         end
         # Generic instance membership is a dispatch relation, not source
@@ -12885,7 +12883,7 @@ module Adamas::HIR
         # lookup, or RTA consumers of the class hierarchy.
         if instances = @module.generic_instances[parent_name]?
           instances.each do |instance_name|
-            next if @lazy_rta_active && !rta_live_owner?(instance_name)
+            next if live_only && !rta_live_owner?(instance_name)
             lower_virtual_targets_for_child(instance_name, parent_name)
           end
         end
@@ -12897,7 +12895,7 @@ module Adamas::HIR
     end
 
     private def append_virtual_target_descendants(owners : Array(String), parent_name : String) : Nil
-      live_only = @lazy_rta_active || broad_virtual_target_root?(parent_name)
+      live_only = @live_types_initialized || broad_virtual_target_root?(parent_name)
       collect_subclasses_cached(parent_name).each do |owner|
         next if live_only && !rta_live_owner?(owner)
         owners << owner
@@ -13268,10 +13266,10 @@ module Adamas::HIR
       replay_idx = 0
       ancestors.each do |ancestor|
         # In lazy RTA, registering a concrete class proves that its shape
-        # exists, not that runtime dispatch can reach it. Broad roots must wait
-        # for exact liveness; eager mode has no later live-type rendezvous and
-        # therefore must retain registration-time replay.
-        next if lazy_rta_enabled? && broad_virtual_target_root?(ancestor) && !rta_live_owner?(class_name)
+        # exists, not that runtime dispatch can reach it. Once the RTA live
+        # set exists, registering a late class cannot bypass that set.
+        live_only = @live_types_initialized || (broad_virtual_target_root?(ancestor) && lazy_rta_enabled?)
+        next if live_only && class_name != ancestor && !rta_live_owner?(class_name)
         targets = @virtual_targets_by_parent[ancestor]?
         next unless targets
         replay_cursor = @virtual_target_replay_cursors[{class_name, ancestor}]? || 0

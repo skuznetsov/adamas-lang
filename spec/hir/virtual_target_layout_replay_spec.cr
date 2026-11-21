@@ -51,6 +51,16 @@ class Adamas::HIR::AstToHir
     mark_live_type(owner)
     undefer_rta_functions
   end
+
+  def __test_record_late_virtual_layout_target : Array(String)
+    initialize_lazy_rta
+    @lazy_rta_active = false
+    mark_live_type("LateVirtualLive")
+    record_virtual_target("LateVirtualRoot", "read", [TypeRef::INT32], false, false)
+    owners = [] of String
+    append_virtual_target_descendants(owners, "LateVirtualRoot")
+    owners
+  end
 end
 
 private def virtual_target_layout_replay_fixture(root_kind : Symbol) : Adamas::HIR::AstToHir
@@ -110,6 +120,50 @@ describe "virtual target replay after layout invalidation" do
     converter.module.has_function_with_body?(name).should be_false
     converter.__test_make_virtual_layout_owner_live("UninstantiatedVirtualLayoutOwner").should eq(1)
     converter.__test_virtual_layout_deferred?(name).should be_false
+  end
+
+  it "admits an exact descendant only when live across pending passes" do
+    source = <<-CRYSTAL
+      abstract class LateVirtualRoot
+        abstract def read(value : Int32) : Int32
+      end
+      class LateVirtualLive < LateVirtualRoot
+        def read(value : Int32) : Int32
+          value
+        end
+      end
+      class LateVirtualCold < LateVirtualRoot
+        def read(value : Int32) : Int32
+          value &+ 1
+        end
+      end
+      class LateVirtualRegistered < LateVirtualRoot
+        def read(value : Int32) : Int32
+          value &+ 2
+        end
+      end
+    CRYSTAL
+    parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
+    parsed = parser.parse_program
+    parser.diagnostics.should be_empty
+    converter = Adamas::HIR::AstToHir.new(parsed.arena)
+    classes = parsed.roots.map { |id| parsed.arena[id].as(Adamas::Compiler::Frontend::ClassNode) }
+    classes.first(3).each { |node| converter.register_class(node) }
+    converter.__test_record_late_virtual_layout_target.should eq(["LateVirtualLive"])
+    converter.register_class(classes.last)
+
+    overrides = converter.module.virtual_dispatch_target_overrides
+    live_key = {"LateVirtualRoot", "LateVirtualLive", "read$Int32", 1}
+    cold_key = {"LateVirtualRoot", "LateVirtualCold", "read$Int32", 1}
+    registered_key = {"LateVirtualRoot", "LateVirtualRegistered", "read$Int32", 1}
+    overrides[live_key]?.should eq("LateVirtualLive#read$Int32")
+    overrides[cold_key]?.should be_nil
+    overrides[registered_key]?.should be_nil
+
+    converter.__test_make_virtual_layout_owner_live("LateVirtualCold")
+    overrides[cold_key]?.should eq("LateVirtualCold#read$Int32")
+    converter.module.has_function_with_body?("LateVirtualCold#read$Int32").should be_true
+    overrides[registered_key]?.should be_nil
   end
 
   [:module, :class].each do |root_kind|

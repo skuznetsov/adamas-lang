@@ -29404,3 +29404,24 @@ changes. No stdlib edits.
   stops at the existing pending `CLI#run_check` result on installed stdlib
   1.22.3 (205.51s) and bundled stdlib 1.18.2 (209.73s). Neither run
   produces S2.
+
+### Virtual target admission between RTA passes (2026-11-21)
+
+- [x] Keep the established RTA liveness set authoritative for descendant
+  dispatch between pending passes. Record the virtual request independently
+  and replay it when the exact owner becomes live. Late class registration
+  applies the same admission rule.
+- The parent publishes an unreachable IO::ARGF override from
+  Sync::Error#inspect_with_backtrace and leaves its body pending. MIR rejects
+  the resulting exact target. The native prelude regression, including the
+  closed file descriptor fixture, and the generic constructor restriction
+  suite agree with Crystal 1.22.3 on the candidate.
+- The five HIR examples pass. The new example checks live descendants, a
+  class registered between pending passes, and replay when a cold descendant
+  becomes live. A direct IO::ARGF read still hits the same earlier
+  Polling#close exact definition conflict on parent and candidate.
+- Fresh S1 → S2 at source seal
+  `2128011891d23de0d6e7843ec2a31a35487a6c4349264d0cc899e986fbfcfaf5`
+  stops at the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (202.07s) and bundled stdlib 1.18.2 (208.71s). Neither run
+  produces S2.
