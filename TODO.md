@@ -1,3 +1,18 @@
+### Typed class accessor storage
+
+- [x] Publish the typed backing class variable for a class accessor with a
+  default and use the declaration's arena for its shared initializer. Raw
+  reads and writes and the generated getter and setter use the same storage.
+  Five native fixtures match Crystal 1.22.3 in lazy and eager mode, including
+  three rejection cases. The nested module accessors and four lazy class
+  variable transaction specs pass. With identical application and stdlib
+  inputs, the LavinMQ HIR run advances from `Log::Metadata.build` to
+  overload selection for `Log::Metadata::Value.new(String)` (64s).
+- [ ] Fresh S1-to-S2 runs at source seal
+  `22587508bcc57afd736a6b7edcf65340e801788bd1f8f2f83416418dea5c1441`
+  both reach the existing `CLI#run_check` pending source result with
+  installed Crystal 1.22.3 (208s) and bundled Crystal 1.18.2 (210s).
+
 ### LavinMQ union overload admission
 
 - [x] Match a resolved argument union using its registered source member

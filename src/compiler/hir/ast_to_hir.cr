@@ -2533,15 +2533,19 @@ module Adamas::HIR
       end
     end
 
+    private record TypedClassAccessorStorage, name : String, restriction : String
+
     private class DeferredClassvarInit
       getter expr_id : Adamas::Compiler::Frontend::ExprId
       getter arena : Adamas::Compiler::Frontend::ArenaLike
       getter owner_class : String
+      getter accessor_storage : TypedClassAccessorStorage?
 
       def initialize(
         @expr_id : Adamas::Compiler::Frontend::ExprId,
         @arena : Adamas::Compiler::Frontend::ArenaLike,
         @owner_class : String,
+        @accessor_storage : TypedClassAccessorStorage? = nil,
       )
       end
     end
@@ -52017,7 +52021,11 @@ module Adamas::HIR
 
       return_type = begin
         if ta = accessor_type_annotation_text(spec)
-          type_ref_for_name(ta)
+          if typed_class_accessor_initializer(owner_name, storage_name)
+            get_class_var_type(storage_name)
+          else
+            type_ref_for_name(ta)
+          end
         elsif spec.predicate
           TypeRef::BOOL
         elsif default_value = spec.default_value
@@ -52031,7 +52039,17 @@ module Adamas::HIR
       func = @module.create_function(full_name, return_type)
       ctx = LoweringContext.new(func, @module, arena)
 
-      if default_value = spec.default_value
+      if typed_class_accessor_initializer(owner_name, storage_name)
+        begin
+          emit_lazy_classvar_init_call(ctx, owner_name, storage_name)
+        rescue ex
+          @module.remove_function(full_name) if @module.function_by_name(full_name).try(&.same?(func))
+          raise ex
+        end
+        value = ClassVarGet.new(ctx.next_id, return_type, owner_name, storage_name)
+        ctx.emit(value)
+        ctx.terminate(Return.new(value.id))
+      elsif default_value = spec.default_value
         flag_name = class_accessor_init_flag_name(storage_name)
         flag_get = ClassVarGet.new(ctx.next_id, TypeRef::BOOL, owner_name, flag_name)
         ctx.emit(flag_get)
@@ -52075,7 +52093,10 @@ module Adamas::HIR
 
     private def generate_class_setter_method(owner_name : String, spec : Adamas::Compiler::Frontend::AccessorSpec)
       storage_name = accessor_storage_name(spec)
-      param_type = if ta = accessor_type_annotation_text(spec)
+      shared_initializer = typed_class_accessor_initializer(owner_name, storage_name)
+      param_type = if shared_initializer
+                     get_class_var_type(storage_name, owner_name)
+                   elsif ta = accessor_type_annotation_text(spec)
                      type_ref_for_name(ta)
                    else
                      TypeRef::VOID
@@ -52090,13 +52111,23 @@ module Adamas::HIR
       ctx.register_local("value", value_param.id)
       ctx.register_type(value_param.id, param_type)
 
+      if shared_initializer
+        begin
+          emit_lazy_classvar_init_call(ctx, owner_name, storage_name)
+        rescue ex
+          @module.remove_function(full_name) if @module.function_by_name(full_name).try(&.same?(func))
+          raise ex
+        end
+      end
       class_var_set = ClassVarSet.new(ctx.next_id, param_type, owner_name, storage_name, value_param.id)
       ctx.emit(class_var_set)
-      flag_name = class_accessor_init_flag_name(storage_name)
-      flag_lit = Literal.new(ctx.next_id, TypeRef::BOOL, true)
-      ctx.emit(flag_lit)
-      flag_set = ClassVarSet.new(ctx.next_id, TypeRef::BOOL, owner_name, flag_name, flag_lit.id)
-      ctx.emit(flag_set)
+      unless shared_initializer
+        flag_name = class_accessor_init_flag_name(storage_name)
+        flag_lit = Literal.new(ctx.next_id, TypeRef::BOOL, true)
+        ctx.emit(flag_lit)
+        flag_set = ClassVarSet.new(ctx.next_id, TypeRef::BOOL, owner_name, flag_name, flag_lit.id)
+        ctx.emit(flag_set)
+      end
       ctx.terminate(Return.new(value_param.id))
     end
 
@@ -88551,8 +88582,8 @@ module Adamas::HIR
     end
 
     # Get class variable type from current class
-    private def get_class_var_type(name : String) : TypeRef
-      if class_name = @current_class
+    private def get_class_var_type(name : String, owner : String? = @current_class) : TypeRef
+      if class_name = owner
         if class_info = @class_info[class_name]?
           class_info.class_vars.each do |cvar|
             return cvar.type if cvar.name == name
@@ -90384,7 +90415,7 @@ module Adamas::HIR
           init_expr_id = entry.expr_id
           init_arena = entry.arena
           owner_class = entry.owner_class
-          cvar_name = extract_deferred_classvar_name(init_arena, init_expr_id)
+          cvar_name = entry.accessor_storage.try(&.name) || extract_deferred_classvar_name(init_arena, init_expr_id)
           next unless cvar_name
           key = "#{owner_class}::#{cvar_name}"
           @classvar_lazy_init_info[key] = entry
@@ -90468,6 +90499,10 @@ module Adamas::HIR
           old_class = @current_class
           @current_class = owner_class
           begin
+            if cvar_name = entry.accessor_storage.try(&.name)
+              emit_lazy_classvar_init_call(ctx, owner_class, cvar_name)
+              next
+            end
             visible_expr_id = unwrap_visibility_expr_id(@arena, init_expr_id)
             node = @arena[visible_expr_id]
             case node
@@ -102535,9 +102570,9 @@ module Adamas::HIR
     # that happened first be clobbered by the initializer (`init; @@seen + 4`
     # where `init` assigns `@@seen` read back the declared default).
     private def emit_lazy_classvar_init_call(ctx : LoweringContext, class_name : String, name : String) : Nil
-      return unless @lazy_classvar_init_active
       key = "#{class_name}::#{name}"
-      return unless @classvar_lazy_init_info.has_key?(key)
+      return unless entry = @classvar_lazy_init_info[key]?
+      return unless @lazy_classvar_init_active || entry.accessor_storage
       init_func_name = classvar_init_func_name(class_name, name)
       # The initializer's own declaration assignment must not call itself.
       return if ctx.function.name == init_func_name
@@ -102718,27 +102753,40 @@ module Adamas::HIR
 
         # Lower through the exact source arena retained with this declaration.
         node = init_arena[init_expr_id]
-        case node
-        when Adamas::Compiler::Frontend::ClassVarDeclNode
-          if val_id = node.value
-            # Uninitialized aggregates still need backing storage: their HIR
-            # representation is a pointer, unlike Crystal's inline global value.
-            value_id = lower_expr(init_ctx, val_id)
-            value_type = init_ctx.type_of(value_id)
-            cvar_name = (safe_slice_to_string(node.name) || "").lstrip('@')
-            if get_class_var_type(cvar_name) == TypeRef::VOID
-              record_class_var_type(owner_class, cvar_name, value_type, nil, source_location_for_node(init_arena, node))
-            end
-            set = ClassVarSet.new(init_ctx.next_id, value_type, owner_class, cvar_name, value_id)
-            init_ctx.emit(set)
+        if storage = info.accessor_storage
+          name = storage.name
+          @current_method_is_class = true
+          @current_namespace_override = owner_class
+          type = get_class_var_type(name)
+          value = lower_accessor_default_value(init_ctx, init_expr_id)
+          if init_ctx.get_block(init_ctx.current_block).terminator.is_a?(Unreachable) && !noreturn_type?(init_ctx.type_of(value))
+            validate_class_accessor_store!(init_ctx, owner_class, storage, value, type, node, node)
+            value = coerce_value_to_type(init_ctx, value, type)
+            init_ctx.emit(ClassVarSet.new(init_ctx.next_id, type, owner_class, name, value))
           end
-        when Adamas::Compiler::Frontend::AssignNode
-          lower_expr(init_ctx, init_expr_id)
-        when Adamas::Compiler::Frontend::ConstantNode
-          lower_expr(init_ctx, init_expr_id)
+        else
+          case node
+          when Adamas::Compiler::Frontend::ClassVarDeclNode
+            if val_id = node.value
+              # Uninitialized aggregates still need backing storage: their HIR
+              # representation is a pointer, unlike Crystal's inline global value.
+              value_id = lower_expr(init_ctx, val_id)
+              value_type = init_ctx.type_of(value_id)
+              cvar_name = (safe_slice_to_string(node.name) || "").lstrip('@')
+              if get_class_var_type(cvar_name) == TypeRef::VOID
+                record_class_var_type(owner_class, cvar_name, value_type, nil, source_location_for_node(init_arena, node))
+              end
+              set = ClassVarSet.new(init_ctx.next_id, value_type, owner_class, cvar_name, value_id)
+              init_ctx.emit(set)
+            end
+          when Adamas::Compiler::Frontend::AssignNode
+            lower_expr(init_ctx, init_expr_id)
+          when Adamas::Compiler::Frontend::ConstantNode
+            lower_expr(init_ctx, init_expr_id)
+          end
         end
 
-        init_ctx.terminate(Jump.new(done_block))
+        init_ctx.terminate_if_open(Jump.new(done_block))
 
         # done block: return void
         init_ctx.switch_to_block(done_block)
@@ -125328,6 +125376,31 @@ module Adamas::HIR
       @function_types.has_key?(name) || @function_types.has_key?(base_name)
     end
 
+    private def typed_class_accessor_initializer(owner_name : String, storage_name : String) : TypedClassAccessorStorage?
+      @classvar_lazy_init_info["#{owner_name}::#{storage_name}"]?.try(&.accessor_storage)
+    end
+
+    private def register_typed_class_accessor_storage(
+      owner_name : String,
+      storage_name : String,
+      spec : Adamas::Compiler::Frontend::AccessorSpec,
+      type : TypeRef,
+    ) : Nil
+      return if type == TypeRef::VOID
+      return unless (restriction = accessor_type_annotation_text(spec)) && (value = spec.default_value)
+      key = "#{owner_name}::#{storage_name}"
+      return if typed_class_accessor_initializer(owner_name, storage_name)
+
+      # A typed accessor declaration introduces the backing @@variable in
+      # the owner's scope. Getter, setter, and direct accesses share its
+      # declared type and the ordinary class-variable initialization guard.
+      record_class_var_type(owner_name, storage_name, type, nil, source_location_for_node(@arena, @arena[value]))
+      storage = TypedClassAccessorStorage.new(storage_name, restriction)
+      entry = DeferredClassvarInit.new(value, @arena, owner_name, storage)
+      @classvar_lazy_init_info[key] = entry
+      @deferred_classvar_inits << entry
+    end
+
     private def register_class_accessor_entry(
       owner_name : String,
       spec : Adamas::Compiler::Frontend::AccessorSpec,
@@ -125368,6 +125441,7 @@ module Adamas::HIR
           return_type,
         )
         set_accessor_visibility(full_name, visibility)
+        register_typed_class_accessor_storage(owner_name, storage_name, spec, return_type)
         entry = ClassAccessorEntry.new(owner_name, spec, @arena, :getter, visibility)
         @class_accessor_entries[full_name] = entry
         @class_accessor_entries[base_name] = entry
@@ -125390,6 +125464,7 @@ module Adamas::HIR
         full_name = mangle_function_name(base_name, [param_type])
         register_function_type(full_name, param_type)
         set_accessor_visibility(full_name, visibility)
+        register_typed_class_accessor_storage(owner_name, storage_name, spec, param_type)
         entry = ClassAccessorEntry.new(owner_name, spec, @arena, :setter, visibility)
         @class_accessor_entries[full_name] = entry
         @class_accessor_entries[base_name] = entry
@@ -157952,6 +158027,36 @@ module Adamas::HIR
       )
     end
 
+    private def validate_class_accessor_store!(
+      ctx : LoweringContext,
+      owner : String,
+      storage : TypedClassAccessorStorage,
+      value : ValueId,
+      target : TypeRef,
+      node : Adamas::Compiler::Frontend::Node,
+      value_node : Adamas::Compiler::Frontend::Node? = nil,
+    ) : Nil
+      actual = source_call_argument(ctx, value, preserve_value_facts: true)
+      # Source class objects may use the same TypeRef as their instances.
+      # A carrier check alone cannot validate those stores.
+      has_literal = actual.type_literal || actual.value_facts.try(&.any? { |(_, literal)| literal })
+      if has_literal || proc_annotation_has_type_literal_arm?(storage.restriction)
+        bindings = generic_owner_info(owner).try(&.map) || {} of String => String
+        pattern = build_source_block_result_pattern(storage.restriction, owner, bindings.keys, bindings)
+        return if pattern.valid && !pattern.has_unbound_formal? && source_default_argument_matches_pattern?(actual, pattern)
+        actual_name = proc_source_type_name(actual)
+      else
+        actual_type = ctx.type_of(value)
+        incompatible = incompatible_declared_ivar_store_type(ctx, value, actual_type, target, value_node)
+        return unless incompatible || actual_type == TypeRef::VOID
+        actual_name = get_type_name_from_ref(incompatible || actual_type)
+      end
+      raise LoweringError.new(
+        "class variable '@@#{storage.name}' of #{owner} must be #{storage.restriction}, not #{actual_name}",
+        node,
+      )
+    end
+
     private def lower_assign(
       ctx : LoweringContext,
       node : Adamas::Compiler::Frontend::AssignNode,
@@ -158314,6 +158419,9 @@ module Adamas::HIR
             class_map[name] = enum_name
           end
         end
+        if storage = typed_class_accessor_initializer(class_name, name)
+          validate_class_accessor_store!(ctx, class_name, storage, value_id, cvar_type, node, source_arena[node.value])
+        end
         # Coerce value to classvar type (e.g., wrap bare ptr into union)
         if cvar_type != TypeRef::VOID
           value_id = coerce_value_to_type(ctx, value_id, cvar_type)
@@ -158450,6 +158558,16 @@ module Adamas::HIR
              @enum_info.try(&.has_key?(static_owner))
             setter_name = "#{field_name}="
             full_method_name = resolve_class_method_with_inheritance(static_owner, setter_name) || "#{static_owner}.#{setter_name}"
+            if (entry = @class_accessor_entries[full_method_name]?) && entry.kind == :setter &&
+               (storage = typed_class_accessor_initializer(entry.owner, field_name)) &&
+               function_def_overload_keys(full_method_name).empty?
+              target_type = get_class_var_type(field_name, entry.owner)
+              validate_class_accessor_store!(ctx, entry.owner, storage, value_id, target_type, node, value_node)
+              full_method_name = mangle_function_name(full_method_name, [target_type])
+              validate_call_visibility!(ctx, node, target_member, nil, setter_name, full_method_name,
+                false, 1, static_receiver: static_owner)
+              value_id = coerce_value_to_type(ctx, value_id, target_type)
+            end
             arg_types = [ctx.type_of(value_id)]
             return_type = get_function_return_type(full_method_name)
             remember_callsite_arg_types(full_method_name, arg_types)
@@ -159920,6 +160038,9 @@ module Adamas::HIR
             end
             class_map[name] = enum_name
           end
+        end
+        if storage = typed_class_accessor_initializer(class_name, name)
+          validate_class_accessor_store!(ctx, class_name, storage, value_id, cvar_type, target_cvar)
         end
         # Coerce value to classvar type (e.g., wrap bare ptr into union)
         if cvar_type != TypeRef::VOID
