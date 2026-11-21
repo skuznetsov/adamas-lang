@@ -17761,6 +17761,7 @@ module Adamas::HIR
       offset_ref : Pointer(Int32)? = nil,
       pending_ivar_annotations : Array(Adamas::Compiler::Semantic::AnnotationInfo)? = nil,
       specialize_declared_ivar_type_params : Bool = false,
+      init_capture : InitParamsCapture? = nil,
     ) : Nil
       return if expr_id.invalid?
       pending = pending_ivar_annotations || [] of Adamas::Compiler::Semantic::AnnotationInfo
@@ -17774,6 +17775,7 @@ module Adamas::HIR
           offset_ref,
           pending,
           specialize_declared_ivar_type_params,
+          init_capture,
         )
       end
     end
@@ -17787,6 +17789,7 @@ module Adamas::HIR
       offset_ref : Pointer(Int32)? = nil,
       pending_ivar_annotations : Array(Adamas::Compiler::Semantic::AnnotationInfo)? = nil,
       specialize_declared_ivar_type_params : Bool = false,
+      init_capture : InitParamsCapture? = nil,
     ) : Nil
       return if expr_id.invalid?
       pending = pending_ivar_annotations || [] of Adamas::Compiler::Semantic::AnnotationInfo
@@ -17842,7 +17845,8 @@ module Adamas::HIR
             visited_extends,
             ivars,
             offset_ref,
-            pending
+            pending,
+            init_capture: init_capture,
           )
           i += 1
         end
@@ -17867,7 +17871,8 @@ module Adamas::HIR
                 visited_extends,
                 ivars,
                 offset_ref,
-                pending
+                pending,
+                init_capture: init_capture,
               )
               i += 1
             end
@@ -17893,7 +17898,8 @@ module Adamas::HIR
               visited_extends,
               ivars,
               offset_ref,
-              pending
+              pending,
+              init_capture: init_capture,
             )
             i += 1
           end
@@ -17918,7 +17924,8 @@ module Adamas::HIR
               visited_extends,
               ivars,
               offset_ref,
-              pending
+              pending,
+              init_capture: init_capture,
             )
             i += 1
           end
@@ -17973,7 +17980,8 @@ module Adamas::HIR
             visited_extends,
             ivars,
             offset_ref,
-            pending
+            pending,
+            init_capture: init_capture,
           )
           i += 1
         end
@@ -17992,6 +18000,9 @@ module Adamas::HIR
         mark_macro_generated_parameter_def(member)
         method_name = def_method_name_from_node(member, @arena) || ""
         register_type_method_from_def(member, class_name, record_source_accessor_order: true)
+        if method_name == "initialize" && !def_receiver_is_self_from_node(member, @arena) && ivars && offset_ref
+          capture_class_macro_initializer(member, class_name, ivars, offset_ref, init_capture)
+        end
       when Adamas::Compiler::Frontend::InstanceVarDeclNode
         if ivars && offset_ref
           ivar_name = (safe_slice_to_string(member.name) || "")
@@ -18093,7 +18104,8 @@ module Adamas::HIR
             visited_extends,
             ivars,
             offset_ref,
-            pending
+            pending,
+            init_capture: init_capture,
           )
         elsif result == false
           if else_body = member.else_body
@@ -18106,7 +18118,8 @@ module Adamas::HIR
                 visited_extends,
                 ivars,
                 offset_ref,
-                pending
+                pending,
+                init_capture: init_capture,
               )
             else
               register_class_members_from_expansion(
@@ -18116,7 +18129,8 @@ module Adamas::HIR
                 visited_extends,
                 ivars,
                 offset_ref,
-                pending
+                pending,
+                init_capture: init_capture,
               )
             end
           end
@@ -18128,7 +18142,8 @@ module Adamas::HIR
             visited_extends,
             ivars,
             offset_ref,
-            pending
+            pending,
+            init_capture: init_capture,
           )
           if else_body = member.else_body
             register_class_members_from_expansion(
@@ -18138,7 +18153,8 @@ module Adamas::HIR
               visited_extends,
               ivars,
               offset_ref,
-              pending
+              pending,
+              init_capture: init_capture,
             )
           end
         end
@@ -18158,7 +18174,8 @@ module Adamas::HIR
                   visited_extends,
                   ivars,
                   offset_ref,
-                  pending
+                  pending,
+                  init_capture: init_capture,
                 )
               end
             end
@@ -18175,7 +18192,8 @@ module Adamas::HIR
                   visited_extends,
                   ivars,
                   offset_ref,
-                  pending
+                  pending,
+                  init_capture: init_capture,
                 )
               end
             end
@@ -18297,7 +18315,8 @@ module Adamas::HIR
                   visited_extends,
                   ivars,
                   offset_ref,
-                  pending
+                  pending,
+                  init_capture: init_capture,
                 )
               ensure
                 @arena = old_arena
@@ -40156,9 +40175,18 @@ module Adamas::HIR
       end
       register_type_method_from_def(def_node, class_name)
 
-      return unless method_name == "initialize"
-      return unless ivars && offset_ref
+      if method_name == "initialize" && ivars && offset_ref
+        capture_class_macro_initializer(def_node, class_name, ivars, offset_ref, init_capture)
+      end
+    end
 
+    private def capture_class_macro_initializer(
+      def_node : Adamas::Compiler::Frontend::DefNode,
+      class_name : String,
+      ivars : Array(IVarInfo),
+      offset_ref : Pointer(Int32),
+      init_capture : InitParamsCapture?,
+    ) : Nil
       if init_capture && init_capture.source == :none
         init_capture.source = :class
         if params = def_node.params
@@ -45698,7 +45726,8 @@ module Adamas::HIR
                           defined_class_method_full_names,
                           Set(String).new,
                           ivars,
-                          pointerof(offset)
+                          pointerof(offset),
+                          init_capture: init_capture,
                         )
                       end
                     ensure
@@ -45735,7 +45764,8 @@ module Adamas::HIR
                         defined_class_method_full_names,
                         Set(String).new,
                         ivars,
-                        pointerof(offset)
+                        pointerof(offset),
+                        init_capture: init_capture,
                       )
                     end
                   ensure

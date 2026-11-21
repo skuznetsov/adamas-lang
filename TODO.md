@@ -1,3 +1,20 @@
+### Instance storage for macro-generated constructors
+
+- [x] Carry initializer capture through class declaration macro calls.
+  Generated instance constructors now register parameter-derived fields with
+  the expansion's Def and arena. Class methods named `initialize` do not
+  contribute instance fields. The native regression fails on the parent and
+  matches Crystal 1.22.3 in lazy and eager HIR. Full compilation also rejects
+  an incompatible `UInt64` constructor argument in both modes.
+- [ ] Both the parent and this revision still let the incompatible argument
+  through the separate `--no-codegen` path. Reuse the full lowering check's
+  selected constructor facts in check mode. Registration of generated class
+  aliases and explicitly qualified declaration macros remains separate.
+- [ ] Fresh S1-to-S2 runs at source seal
+  `94ed837481b233dc5b71db64063cfe9819cbb747c56e61b036a321ed285f2e22`
+  reach the existing `CLI#run_check` pending source result with installed
+  Crystal 1.22.3 (209s) and bundled Crystal 1.18.2 (211s).
+
 ### Typed class accessor storage
 
 - [x] Publish the typed backing class variable for a class accessor with a
