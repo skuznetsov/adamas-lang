@@ -121114,8 +121114,7 @@ module Adamas::HIR
       bound = capture.binding
       body = capture.normal_exit_body
       return false unless bound && body && body.name == capture.name
-      return false unless force_lower_replay_callsite_current?(capture.name, bound) &&
-                          reconcile_recursive_producer_replays(replay, bound)
+      return false unless reconcile_normal_exit_producer_replays?(capture.name, replay, bound)
       if active
         return false unless function_state(capture.name).in_progress? &&
                             @module.function_by_name(capture.name).try(&.same?(body))
@@ -121123,6 +121122,34 @@ module Adamas::HIR
         return false if @module.function_by_name(capture.name) || function_state(capture.name).in_progress?
       end
       source_checked_normal_exit?(body, missing, capture.pending_normal_exit_calls)
+    end
+
+    private def reconcile_normal_exit_producer_replays?(
+      name : String, observed : ForceLowerReplayCallsite, bound : ForceLowerReplayCallsite,
+    ) : Bool
+      return false unless force_lower_replay_callsite_current?(name, observed) &&
+                          force_lower_replay_callsite_current?(name, bound)
+      return true if reconcile_recursive_producer_replays(observed, bound)
+
+      # A call can select a declaration under its restricted signature and
+      # specialize that same Def and arena under the emitted concrete symbol.
+      # Compare their checked invocation before inspecting the body's CFG.
+      observed_source = observed.exact_source_binding || return false
+      bound_source = bound.exact_source_binding || return false
+      observed_key = observed_source.source_registry_name || return false
+      bound_key = bound_source.source_registry_name || return false
+      return false if observed_key == bound_key || (observed_key != name && bound_key != name)
+      family = strip_type_suffix(name)
+      return false unless strip_type_suffix(observed_key) == family && strip_type_suffix(bound_key) == family
+      return false unless observed_source.physical_name.nil? && bound_source.physical_name.nil? &&
+                          observed_source.physical_def.nil? && bound_source.physical_def.nil? &&
+                          observed_source.physical_arena.nil? && bound_source.physical_arena.nil?
+      return false unless ordinary_recursive_source_callsite?(name, observed_source, observed.callsite) &&
+                          ordinary_recursive_source_callsite?(name, bound_source, bound.callsite)
+
+      normalized = bound.copy_with(source_registry_name: observed_key,
+        exact_source_binding: bound_source.copy_with(source_registry_name: observed_key))
+      !reconcile_recursive_producer_replays(observed, normalized).nil?
     end
 
     private record NormalExitEntry, function : Function, block : BlockId, block_body : Function?

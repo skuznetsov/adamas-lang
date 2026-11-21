@@ -29425,3 +29425,23 @@ changes. No stdlib edits.
   stops at the existing pending `CLI#run_check` result on installed stdlib
   1.22.3 (202.07s) and bundled stdlib 1.18.2 (208.71s). Neither run
   produces S2.
+
+### Exact source ownership of a checked normal exit (2026-11-21)
+
+- [x] Reconcile restricted and specialized registration keys when a checked
+  discarded call and its exact body belong to the same ordinary invocation.
+  The source declaration, arena, actuals and entry bindings must match, and
+  one key must be the emitted symbol. The control-flow proof still runs on
+  the live body.
+- The nine focused HIR cases pass, including rejection of a different Def,
+  arena, entry binding or stale registration. The existing pending-result
+  runtime regression and its rejected calls agree with Crystal 1.22.3 in
+  lazy and eager HIR.
+- On the reduced compiler `SymbolCollector` application, the parent stops on
+  a pending `visit` result. The candidate advances to a named `Process.new`
+  overload mismatch. Follow that call separately from the result retry.
+- Fresh S1 → S2 at source seal
+  `10301e2eb4c49e823b833447ac3b532ddd28f7f302f30b67bd76e02ee4938bb7`
+  still reports the pending `CLI#run_check` result on installed stdlib
+  1.22.3 (203.72s) and bundled stdlib 1.18.2 (208.33s). Neither run
+  produces S2.
