@@ -1562,8 +1562,10 @@ module Adamas::HIR
   # Raw function pointer (for passing Crystal proc literals to C functions)
   class FuncPointer < Value
     getter func_name : String
+    # A direct block thunk carries the exact body selected when it was lowered.
+    getter block_body : Function?
 
-    def initialize(id : ValueId, type : TypeRef, @func_name : String)
+    def initialize(id : ValueId, type : TypeRef, @func_name : String, *, @block_body : Function? = nil)
       super(id, type)
     end
 

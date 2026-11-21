@@ -101136,8 +101136,8 @@ module Adamas::HIR
       get_type_name_from_ref(type_ref)
     end
 
-    private def source_callback_value_definition(ctx : LoweringContext, id : ValueId) : Value?
-      ctx.function.blocks.each do |block|
+    private def source_callback_value_definition(function : Function, id : ValueId) : Value?
+      function.blocks.each do |block|
         block.instructions.each do |instruction|
           return instruction if instruction.id == id
         end
@@ -101152,11 +101152,11 @@ module Adamas::HIR
       current = arg_id
       visited = Set(ValueId).new
       while visited.add?(current)
-        producer = source_callback_value_definition(ctx, current)
+        producer = source_callback_value_definition(ctx.function, current)
         if producer.is_a?(Copy)
           current = producer.source
         elsif producer.is_a?(MakeProc)
-          environment = source_callback_value_definition(ctx, producer.env_ptr)
+          environment = source_callback_value_definition(ctx.function, producer.env_ptr)
           if environment.is_a?(Literal) && environment.value.nil?
             return producer.fn_ptr
           elsif environment.is_a?(MakeClosure)
@@ -120716,56 +120716,64 @@ module Adamas::HIR
       source_checked_normal_exit?(body, missing, capture.pending_normal_exit_calls)
     end
 
+    private record NormalExitEntry, function : Function, block : BlockId, block_body : Function?
+
     private def source_checked_normal_exit?(
       root : Function, missing : Array(ForceLowerProvisionalCall)? = nil,
       root_calls : Array(ForceLowerProvisionalCall)? = nil,
     ) : Bool
       # Reachability grows only from an exact entry or a call already proved to
       # return. Each suspended program point is resumed at most once.
-      work = [{root, root.entry_block, 0}]
-      visited = Set({Function, BlockId}).new
-      visited.add({root, root.entry_block})
-      returns = Set(Function).new
-      waiting = {} of Function => Array({Function, BlockId, Int32})
+      start = NormalExitEntry.new(root, root.entry_block, nil)
+      work = [{start, start.block, 0}]
+      visited = Set({NormalExitEntry, BlockId}).new
+      visited.add({start, start.block})
+      returns = Set(NormalExitEntry).new
+      waiting = {} of NormalExitEntry => Array({NormalExitEntry, BlockId, Int32})
       while step = work.pop?
-        function, block_id, index = step
-        next if returns.includes?(function) || @control_flow_dead_blocks.includes?({function.id, block_id})
+        entry, block_id, index = step
+        function = entry.function
+        next if returns.includes?(entry) || @control_flow_dead_blocks.includes?({function.id, block_id})
         block = function.blocks[block_id]? || next
         while instruction = block.instructions[index]?
           case instruction
           when TryBegin
             if (successor = checked_try_normal_successor(block, index, instruction)) &&
-               visited.add?({function, successor})
-              work << {function, successor, 0}
+               visited.add?({entry, successor})
+              work << {entry, successor, 0}
             end
             break
-          when Raise, Yield
+          when Raise
             break
           when ExternCall
             break if instruction.noreturn
-          when Call
-            # An authorized atomic call lowers to an instruction. It has no
-            # source body to wait for and cannot terminate normal control flow.
-            # Use the instruction types that MIR sees before coercion.
-            if !noreturn_type?(instruction.type) &&
-               instruction.backend_atomic_primitive_operation { |arg| hir_value_type_in_function(function, arg, reconstruct_array_literal: false) }
-              index += 1
-              next
-            end
-            unless callee_entry = normal_exit_call_entry(function, instruction)
-              if missing && function_state(instruction.method_name).pending?
-                calls = function.same?(root) ? root_calls : @pending_normal_exit_calls[function]?
-                if obligation = calls.try(&.find { |entry| entry.call.same?(instruction) })
-                  missing << obligation
-                end
+          when Call, Yield
+            if instruction.is_a?(Call)
+              # An authorized atomic call lowers to a single instruction.
+              if !noreturn_type?(instruction.type) &&
+                 instruction.backend_atomic_primitive_operation { |arg| hir_value_type_in_function(function, arg, reconstruct_array_literal: false) }
+                index += 1
+                next
               end
-              break
+              unless callee_entry = normal_exit_call_entry(function, instruction)
+                if missing && function_state(instruction.method_name).pending?
+                  calls = function.same?(root) ? root_calls : @pending_normal_exit_calls[function]?
+                  if obligation = calls.try(&.find { |observed| observed.call.same?(instruction) })
+                    missing << obligation
+                  end
+                end
+                break
+              end
+              target, target_entry = callee_entry
+              called = NormalExitEntry.new(target, target_entry, normal_exit_block_argument(function, instruction, target))
+            else
+              target = normal_exit_yield_body(entry, instruction) || break
+              called = NormalExitEntry.new(target, target.entry_block, nil)
             end
-            target, target_entry = callee_entry
-            unless returns.includes?(target)
-              (waiting[target] ||= [] of {Function, BlockId, Int32}) << {function, block_id, index + 1}
-              if visited.add?({target, target_entry})
-                work << {target, target_entry, 0}
+            unless returns.includes?(called)
+              (waiting[called] ||= [] of {NormalExitEntry, BlockId, Int32}) << {entry, block_id, index + 1}
+              if visited.add?({called, called.block})
+                work << {called, called.block, 0}
               end
               break
             end
@@ -120776,20 +120784,53 @@ module Adamas::HIR
 
         terminator = block.terminator
         if terminator.is_a?(Return)
-          return true if function.same?(root)
-          returns.add(function)
-          if callers = waiting.delete(function)
+          return true if entry == start
+          returns.add(entry)
+          if callers = waiting.delete(entry)
             work.concat(callers)
           end
         else
           terminator.successors.each do |successor|
-            if visited.add?({function, successor})
-              work << {function, successor, 0}
+            if visited.add?({entry, successor})
+              work << {entry, successor, 0}
             end
           end
         end
       end
       false
+    end
+
+    # Only the source call's exact trailing block operand can bind its yield.
+    # A Proc signature by itself says nothing about reaching a normal return.
+    private def normal_exit_block_argument(caller : Function, call : Call, target : Function) : Function?
+      formal = target.params.last? || return
+      return unless formal.is_block && !target.heap_block_param &&
+                    target.params.count(&.is_block) == 1 &&
+                    target.params.size == call.args.size + (call.has_receiver? ? 1 : 0)
+      argument = call.args.last? || return
+      pointer = source_callback_value_definition(caller, argument).as?(FuncPointer) || return
+      body = pointer.block_body || return
+      return unless pointer.type == formal.type &&
+                    @module.function_by_name(pointer.func_name).try(&.same?(body)) &&
+                    @module.has_function_with_body?(pointer.func_name) &&
+                    !@force_lower_provisional_dependencies.has_key?(body.name)
+      abi = raw_callback_abi_for_proc_type(formal.type) || return
+      return unless body.return_type == abi.return_type && body.params.map(&.type) == abi.param_types
+      body
+    end
+
+    private def normal_exit_yield_body(entry : NormalExitEntry, instruction : Yield) : Function?
+      body = entry.block_body || return
+      return if noreturn_type?(instruction.type) || instruction.type != body.return_type
+      function = entry.function
+      formal = function.params.last
+      return if (target = instruction.target) && target != formal.id
+      if contract = instruction.target_contract
+        return unless contract.type == formal.type && contract.carrier.raw_fnptr_callback?
+      end
+      return unless instruction.args.size == body.params.size &&
+                    instruction.args.each_with_index.all? { |arg, index| hir_value_type_in_function(function, arg, reconstruct_array_literal: false) == body.params[index].type }
+      body
     end
 
     private def pending_normal_exit_call_current?(observed : ForceLowerProvisionalCall) : Bool
@@ -164684,7 +164725,7 @@ module Adamas::HIR
       end
 
       # Raw block callback path: return a bare function pointer typed as Proc.
-      fp = FuncPointer.new(ctx.next_id, proc_type, proc_func_name)
+      fp = FuncPointer.new(ctx.next_id, proc_type, proc_func_name, block_body: proc_func)
       ctx.emit(fp)
       ctx.register_type(fp.id, proc_type)
       record_block_proc_capture_writebacks(ctx, fp.id, captures, scalar_written_captures, previous_capture_cells, previous_prefer_cell)

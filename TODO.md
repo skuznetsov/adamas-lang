@@ -29182,5 +29182,32 @@ changes. No stdlib edits.
   `8992620bc3af5b834c3ab4c7b89bbb1b47fcec1b6cdedeb71107eb24318278f4`
   stops at the existing pending `CLI#run_check` result on installed
   1.22.3 (200.61s) and bundled 1.18.2 (211.12s). Neither run produces S2.
-- [ ] Verify empty Proc and applied Pointer element arrays together with
-  their native field alignment and typed access contracts.
+- [x] Compare empty arrays of Proc and applied Pointer elements for native
+  class size and field offsets. Both element families keep word alignment
+  at zero count in the no-prelude differential.
+- [ ] Implement native storage for nonempty addressable Proc slots. A captured
+  Proc ivar occupies eight bytes in Adamas and sixteen in Crystal. The same
+  mismatch is observable in `Pointer(Proc)` stride after successful typed
+  calls and overwrites. Preserve the distinct raw block callback ABI.
+
+### Source block normal-exit evidence (2026-11-20)
+
+- [x] Follow a `yield` to the concrete raw block body selected for its exact
+  source call when the body is still current and both signatures agree.
+  Separate normal-exit proof states for calls with the same ABI and different
+  callback bodies.
+- Crystal 1.22.3 and Adamas in lazy and eager HIR agree on the recursive
+  collector fixture, including side effects. The parent fails with a pending
+  `Collector#run_check` result. The HIR spec rejects missing and stale bodies,
+  forwarded operands, and wrong block slots, and distinguishes returning and
+  terminal callbacks bound to the same callee in one proof.
+- Fresh S1 → S2 at source seal
+  `5badb2880620c05172fed69b6ea887d301140fd77a07db3271638a1c10b47a7e`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (199.50s) and bundled 1.18.2 (202.63s). Neither run produces S2.
+- [ ] Restore the exact continuation in the `SymbolCollector` cycle. A trace
+  now resolves the callback through `Array(String)#fetch`. The short retained
+  `handle_scoped_body_macro_expansion` body ends after the `origin_path` copy
+  and contains no return. A later attempt reaches additional macro expansion
+  calls. Check where their suspension and replay are ordered before making
+  any broader normal-exit claim.
