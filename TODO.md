@@ -1,3 +1,16 @@
+### Type aliases from class declaration macros
+
+- [x] Register expanded aliases with their lexical class, source target, and
+  declaration order before selecting constructor overloads. The native
+  regression fails on the parent and matches Crystal 1.22.3 in lazy and
+  eager HIR, including rejection of a sibling class's alias variant.
+- [ ] Fresh S1-to-S2 runs at source seal
+  `b9d7450a7d6d8b224e21d2cc1e803474d09370950b2df66a26a44a70d7aed265`
+  reach the existing pending `CLI#run_check` result with installed Crystal
+  1.22.3 (213s) and bundled Crystal 1.18.2 (243s). The unchanged LavinMQ
+  HIR run still rejects `Log::Metadata::Value.new(String)`. Explicitly
+  qualified class declaration macro calls need their own scope check.
+
 ### Instance storage for macro-generated constructors
 
 - [x] Carry initializer capture through class declaration macro calls.

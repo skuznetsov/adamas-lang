@@ -17752,6 +17752,25 @@ module Adamas::HIR
       end
     end
 
+    private def register_class_expansion_alias(
+      class_name : String,
+      node : Adamas::Compiler::Frontend::AliasNode,
+    ) : Nil
+      name = safe_slice_to_string(node.name) || return
+      target = safe_slice_to_string(node.value) || return
+      full_name = qualified_source_declaration_name(class_name, name)
+      order = source_declaration_order_for(node, @arena)
+      @source_annotation_aliases[full_name] ||= {target.strip, class_name, order}
+
+      old_class = @current_class
+      @current_class = class_name
+      begin
+        register_source_type_alias(full_name, resolve_alias_target(target, class_name))
+      ensure
+        @current_class = old_class
+      end
+    end
+
     private def register_class_members_from_expansion(
       class_name : String,
       expr_id : ExprId,
@@ -18003,6 +18022,8 @@ module Adamas::HIR
         if method_name == "initialize" && !def_receiver_is_self_from_node(member, @arena) && ivars && offset_ref
           capture_class_macro_initializer(member, class_name, ivars, offset_ref, init_capture)
         end
+      when Adamas::Compiler::Frontend::AliasNode
+        register_class_expansion_alias(class_name, member)
       when Adamas::Compiler::Frontend::InstanceVarDeclNode
         if ivars && offset_ref
           ivar_name = (safe_slice_to_string(member.name) || "")
@@ -41042,15 +41063,7 @@ module Adamas::HIR
           )
         end
       when Adamas::Compiler::Frontend::AliasNode
-        alias_name = safe_slice_to_string(expr_node.name) || ""
-        old_class = @current_class
-        target_name = begin
-          @current_class = class_name
-          resolve_alias_target(safe_slice_to_string(expr_node.value) || "", class_name)
-        ensure
-          @current_class = old_class
-        end
-        register_source_type_alias(qualified_source_declaration_name(class_name, alias_name), target_name)
+        register_class_expansion_alias(class_name, expr_node)
       when Adamas::Compiler::Frontend::CallNode
         record_class_macro_call_constants(class_name, expr_node)
       when Adamas::Compiler::Frontend::IdentifierNode
