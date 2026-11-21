@@ -37089,7 +37089,7 @@ module Adamas::HIR
             full_alias_name = qualified_source_declaration_name(module_name, alias_name)
             register_source_type_alias(full_alias_name, target_name)
           when Adamas::Compiler::Frontend::MacroIfNode
-            preregister_macro_if_aliases_in_module(member, module_name)
+            preregister_static_macro_aliases(member, module_name)
           when Adamas::Compiler::Frontend::LibNode
             register_nested_lib(member, module_name)
           end
@@ -37612,31 +37612,41 @@ module Adamas::HIR
       end
     end
 
-    # An alias declared under `{% if flag?(...) %}` must exist, in source
-    # order, before the module's nested types are registered: their own macro
-    # conditions compare against it (`{% if Limb == UInt64 %}` in
-    # Float::FastFloat::Pow5Tables). PASS 2 (process_macro_if_in_module)
-    # registers the same alias again with the same target.
-    private def preregister_macro_if_aliases_in_module(node : Adamas::Compiler::Frontend::MacroIfNode, module_name : String) : Nil
+    # Nested declarations bind their type references in the first source-order
+    # walk. Publish aliases from a static conditional at that same point, before
+    # a later declaration consumes them, as in Socket::Family's integer base.
+    private def preregister_static_macro_aliases(
+      node : Adamas::Compiler::Frontend::MacroIfNode,
+      owner_name : String,
+      *,
+      class_body : Bool = false,
+    ) : Nil
       return if begin_style_body_macro?(node)
       return unless raw_text = macro_if_raw_text(node)
       return unless raw_text.includes?("alias ")
       return if contains_nested_macro_end?(raw_text)
       return unless expanded = expand_flag_macro_text(raw_text)
-      return unless parsed_prog = parse_macro_literal_program(expanded)
-      prog_arena, prog_roots = parsed_prog
-      with_arena(prog_arena) do
-        prog_roots.each do |expr_id|
-          expr_node = unwrap_visibility_member(@arena[expr_id])
-          next unless expr_node.is_a?(Adamas::Compiler::Frontend::AliasNode)
-          old_class = @current_class
-          @current_class = module_name
-          begin
-            register_alias(expr_node)
-          ensure
-            @current_class = old_class
+      parsed = class_body ? parse_macro_literal_class_body(expanded) : parse_macro_literal_program(expanded)
+      return unless parsed
+      parsed_arena, declarations = parsed
+      old_class = @current_class
+      @current_class = owner_name
+      begin
+        with_source_declaration_origin(node, @arena) do
+          with_arena(parsed_arena) do
+            declarations.each do |expr_id|
+              member = unwrap_visibility_member(@arena[expr_id])
+              next unless member.is_a?(Adamas::Compiler::Frontend::AliasNode)
+              if class_body
+                register_class_expansion_alias(owner_name, member)
+              else
+                register_alias(member)
+              end
+            end
           end
         end
+      ensure
+        @current_class = old_class
       end
     end
 
@@ -40523,6 +40533,8 @@ module Adamas::HIR
                     nested_name = (safe_slice_to_string(expr_node.name) || "")
                     full_nested_name = qualified_source_declaration_name(class_name, nested_name)
                     register_enum_with_name(expr_node, full_nested_name, expr_id)
+                  when Adamas::Compiler::Frontend::AliasNode
+                    register_class_expansion_alias(class_name, expr_node)
                   when Adamas::Compiler::Frontend::ModuleNode
                     nested_name = (safe_slice_to_string(expr_node.name) || "")
                     full_nested_name = "#{class_name}::#{nested_name}"
@@ -42188,7 +42200,7 @@ module Adamas::HIR
             register_type_alias(full_class_name, full_class_name)
             register_class_aliases(member, full_class_name)
           elsif member.is_a?(Adamas::Compiler::Frontend::MacroIfNode)
-            preregister_macro_if_aliases_in_module(member, full_name)
+            preregister_static_macro_aliases(member, full_name)
           elsif member.is_a?(Adamas::Compiler::Frontend::LibNode)
             register_nested_lib(member, full_name)
           end
@@ -42676,17 +42688,17 @@ module Adamas::HIR
 
     # Publish source aliases and enums together before nested class signatures.
     private def register_class_aliases(node : Adamas::Compiler::Frontend::ClassNode, class_name : String)
-      if raw_body = node.body
+      return unless raw_body = node.body
+      old_class = @current_class
+      @current_class = class_name
+      begin
         body = class_registration_body(raw_body, @arena)
         body.each do |expr_id|
           next if expr_id.null_ptr? || expr_id.invalid?
           member = unwrap_visibility_member(@arena[expr_id])
           if member.is_a?(Adamas::Compiler::Frontend::AliasNode)
             alias_name = (safe_slice_to_string(member.name) || "")
-            old_class = @current_class
-            @current_class = class_name
             target_name = resolve_alias_target((safe_slice_to_string(member.value) || ""), class_name)
-            @current_class = old_class
             full_alias_name = qualified_source_declaration_name(class_name, alias_name)
             register_source_type_alias(full_alias_name, target_name)
             if env_has?("DEBUG_ALIAS")
@@ -42696,8 +42708,12 @@ module Adamas::HIR
             enum_name = enum_name_from_node(member) || ""
             full_enum_name = qualified_source_declaration_name(class_name, enum_name)
             register_enum_with_name(member, full_enum_name, expr_id)
+          elsif member.is_a?(Adamas::Compiler::Frontend::MacroIfNode)
+            preregister_static_macro_aliases(member, class_name, class_body: true)
           end
         end
+      ensure
+        @current_class = old_class
       end
     end
 
@@ -44340,6 +44356,10 @@ module Adamas::HIR
                   next if nested_name.empty?
                   full_nested_name = qualified_nested_type_name(class_name, nested_name)
                   register_class_with_name(member, full_nested_name, ClassDeclarationSource.new(expr_id, @arena))
+                when Adamas::Compiler::Frontend::AliasNode
+                  register_class_expansion_alias(class_name, member)
+                when Adamas::Compiler::Frontend::MacroIfNode
+                  preregister_static_macro_aliases(member, class_name, class_body: true)
                 when Adamas::Compiler::Frontend::EnumNode
                   next if member.span.start_offset == node.span.start_offset && member.span.end_offset == node.span.end_offset
                   next if source && !definition_header_text_from_source(member.span, source, ["enum "])
@@ -45116,6 +45136,9 @@ module Adamas::HIR
             target_name = resolve_alias_target(safe_slice_to_string(member.value) || "", nested_prefix)
             full_alias_name = qualified_source_declaration_name(nested_prefix, alias_name)
             register_source_type_alias(full_alias_name, target_name)
+          when Adamas::Compiler::Frontend::NodeKind::MacroIf
+            member = member.unsafe_as(Adamas::Compiler::Frontend::MacroIfNode)
+            preregister_static_macro_aliases(member, nested_prefix, class_body: true)
           when Adamas::Compiler::Frontend::NodeKind::Enum
             member = member.unsafe_as(Adamas::Compiler::Frontend::EnumNode)
             enum_name = enum_name_from_node(member) || ""

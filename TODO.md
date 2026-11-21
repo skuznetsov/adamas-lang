@@ -29775,7 +29775,28 @@ changes. No stdlib edits.
   pending child demands. The original edge has an exact current invocation
   at depth zero and still has no body after retry.
 - [ ] Isolate the unsupported inline assembly in the socket witness. The
-  unchanged LavinMQ frontend still reports the outer `Etcd#put_or_get`
-  suspension. Its diagnostic retry now stops at
-  `Socket::Family.from_value(Int32)` from `Socket::Addrinfo#initialize`.
+  Scheduler fix initially exposed the `Socket::Family.from_value(Int32)`
+  suspension under the outer `Etcd#put_or_get` diagnostic.
+
+### Static class macro aliases are visible to nested declarations (2026-11-21)
+
+- [x] Publish aliases from selected static class macro branches during the
+  ordered nested-type scan. Bind enum bases in the lexical class, including
+  the earlier alias scan for classes in nested modules. The active alias
+  reaches the ordinary enum carrier resolver before layout is published.
+- Crystal 1.22.3 and fresh S1 agree on both flag branches in concrete,
+  generic, and module-nested classes, including width, value, and
+  rejection of a numeric argument to a nominal enum parameter. The
+  generated class alias, enum ABI, and virtual module regressions pass.
+- Fresh S1 → S2 at source seal
+  `afd308604582058daae4130a9d36f0c6cf499666e393e2990a29272c78519c41`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (431.44s) and bundled stdlib 1.18.2 (224.95s). Neither run produces S2.
+- [ ] Validate enum carrier admission independently of alias publication.
+  Parent S1 accepts an undefined carrier and a Float32 carrier rejected
+  by Crystal. An alias declared after the enum also needs the
+  declaration-order rejection.
+- [ ] Compare selected and already materialized source definitions of
+  `Crystal::EventLoop::Polling#connect(Socket, Socket::Addrinfo, Time::Span)`.
+  The unchanged LavinMQ HIR compile now reports their collision.
   Object emission, linking, runtime, and tests remain open.

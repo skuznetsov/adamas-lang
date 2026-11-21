@@ -27802,3 +27802,31 @@ That edge has a possible physical body and a different unresolved demand.
 Refresh this evidence if module includer layout, virtual target discovery,
 or the retry eligibility criterion changes. Rollback is the atomic commit
 that introduces these tests and the direct-result guard.
+
+### Nested enum bases bind before class macro alias replay
+
+Class registration published enum carriers during its first nested-type
+walk, before static class macros installed their type aliases. In nested
+module registration the earlier class alias walk also resolved enum bases
+without the enclosing class scope. A later alias registration could fix
+name lookup but the enum retained the original physical carrier.
+
+Publish selected static aliases in the ordered nested-type walk and keep
+the lexical class active for alias consumers. Scope generated alias facts
+to their macro invocation. Retain ordinary nominal enum and carrier
+resolution. The fixture `static_macro_enum_base_repro.sh` matches Crystal
+1.22.3 in lazy and eager HIR for both branches, across plain, generic,
+and nested classes, including the numeric-to-enum argument rejection.
+A no-prelude reduction of the platform-selected alias fails on the parent
+and exits zero with the candidate. General enum base admission remains open.
+At source seal `afd308604582058daae4130a9d36f0c6cf499666e393e2990a29272c78519c41`,
+both S1 → S2 profiles still stop at the existing `CLI#run_check` result
+suspension. The build receipts are in `nov21-enum-carrier-dual`.
+
+The unchanged LavinMQ HIR manifest in `nov21-enum-carrier-lavinmq`
+advances past the earlier `Socket::Family.from_value(Int32)` result and
+fails at a different materialized definition of
+`Crystal::EventLoop::Polling#connect(Socket, Socket::Addrinfo, Time::Span)`.
+This is a compile-time receipt. Refresh after changes to alias and nested
+declaration order or enum base publication. Rollback is the atomic commit
+containing the registration and regression changes.
