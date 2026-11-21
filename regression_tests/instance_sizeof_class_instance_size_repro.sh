@@ -232,6 +232,8 @@ lib Foreign
 end
 
 alias ColdBox = Box(Int64)
+alias BoxTemplate = Box
+alias BoxTemplateChain = BoxTemplate
 alias WideAlias = Wide
 alias WideClass = Wide.class
 alias Word = Int32
@@ -265,6 +267,10 @@ module LayoutGenericScope
 
   def self.local_array_bytes
     instance_sizeof(Array(Int32, UInt8))
+  end
+
+  def self.invalid_root_array_bytes
+    instance_sizeof(::Array(Int32, UInt8))
   end
 end
 
@@ -320,6 +326,7 @@ LibC.exit(69) unless LayoutGenericScope.root_array_bytes == 4
 LibC.exit(70) unless LayoutGenericScope.local_array_bytes == 16
 LibC.exit(71) unless instance_sizeof(Hash(Int32, UInt8)) == 4
 LibC.exit(72) unless LayoutFormalOwner(::Hash(Int32, UInt8)).bytes == 4
+LibC.exit(73) unless instance_sizeof(BoxTemplateChain(UInt8)) == 8
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24
@@ -487,6 +494,13 @@ reject unapplied_generic_union 'LibC.exit(instance_sizeof(Box | Box(Int32)))' "$
 reject explicit_union 'LibC.exit(instance_sizeof(Union(Child, ::Reference)))' "$unstorable_argument"
 reject nested_reference_argument 'LibC.exit(instance_sizeof(Box(Reference)))' "$unstorable_argument"
 reject nested_reference_union 'LibC.exit(instance_sizeof(Box(Reference | Child)))' "$unstorable_union"
+wrong_arity='wrong number of type vars'
+reject extra_array_argument 'LibC.exit(instance_sizeof(Array(Int32, UInt8)))' "$wrong_arity"
+reject missing_hash_argument 'LibC.exit(instance_sizeof(Hash(Int32)))' "$wrong_arity"
+reject rooted_array_arity 'LibC.exit(LayoutGenericScope.invalid_root_array_bytes)' "$wrong_arity"
+reject alias_template_arity 'LibC.exit(instance_sizeof(BoxTemplateChain(Int32, UInt8)))' "$wrong_arity"
+reject nongeneric_application 'LibC.exit(instance_sizeof(String(Int32)))' "$wrong_arity|not a generic type"
+reject applied_alias_arguments 'LibC.exit(instance_sizeof(ColdBox(UInt8)))' 'already applied type alias|not a generic type'
 reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
 reject value_operand 'LibC.exit(instance_sizeof(local))' "$syntax"
 reject empty_operand 'LibC.exit(instance_sizeof())' "$syntax"

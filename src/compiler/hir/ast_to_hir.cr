@@ -162389,7 +162389,11 @@ module Adamas::HIR
         # Compiler generic-base tables are fallback resolution hints, not proof
         # that the Crystal source program declared a usable base type.
         validate_source_type_annotation!(generic.base, owner_name, node, depth + 1, use: operand_use)
-        split_generic_type_args(generic.args).each do |argument|
+        arguments = split_generic_type_args(generic.args)
+        # Non-identity annotation uses are reachable only from an instance
+        # layout operand. Keep ordinary Proc annotations outside this check.
+        validate_source_layout_generic_arity!(generic.base, arguments, owner_name, node, depth + 1) unless use.identity?
+        arguments.each do |argument|
           if generic.base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
             validate_source_type_annotation!(entry[1], owner_name, node, depth + 1, use: argument_use)
           elsif !value_literal_name?(argument) && numeric_constant_type_arg(argument).nil?
@@ -162461,6 +162465,151 @@ module Adamas::HIR
         STDERR.puts "[SOURCE_RETURN_FLOW] stage=unresolved_type source=#{source_name} name=#{name} owner=#{owner_name || "-"} current_class=#{@current_class || "-"} current_method=#{@current_method || "-"} map=#{@type_param_map.map { |key, value| "#{key}=>#{value}" }.join(";")} depth=#{depth} location=#{location}"
       end
       raise LoweringError.new("undefined constant #{name}", node)
+    end
+
+    private enum SourceLayoutGenericArityKind
+      Fixed
+      NonGeneric
+      Unsupported
+      Unknown
+      AlreadyApplied
+    end
+
+    private record SourceLayoutGenericArityInfo,
+      kind : SourceLayoutGenericArityKind,
+      name : String,
+      formals : Array(String) = [] of String
+
+    private def validate_source_layout_generic_arity!(
+      base : String,
+      arguments : Array(String),
+      owner_name : String?,
+      node : Adamas::Compiler::Frontend::Node,
+      depth : Int32,
+    ) : Nil
+      # A syntactic splat's expanded arity is not its argument-list length.
+      # Leave those shapes to their existing path rather than guessing.
+      return if arguments.any? { |argument| argument.strip.starts_with?("*") }
+
+      info = source_layout_generic_arity_info(base, owner_name, node, depth)
+      case info.kind
+      when SourceLayoutGenericArityKind::AlreadyApplied
+        raise LoweringError.new("can't apply type arguments to already applied type alias #{base}", node)
+      when SourceLayoutGenericArityKind::Fixed
+        expected = info.formals.size
+        if arguments.size != expected
+          signature = "#{info.name}(#{info.formals.join(", ")})"
+          raise LoweringError.new("wrong number of type vars for #{signature} (given #{arguments.size}, expected #{expected})", node)
+        end
+      when SourceLayoutGenericArityKind::NonGeneric
+        unless arguments.empty?
+          raise LoweringError.new("wrong number of type vars for #{info.name} (given #{arguments.size}, expected 0)", node)
+        end
+      else
+        # Variadic, special-syntax, and unresolved identities do not have a
+        # fixed source arity that this check can safely impose.
+      end
+    end
+
+    private def source_layout_generic_arity_info(
+      source_name : String,
+      owner_name : String?,
+      node : Adamas::Compiler::Frontend::Node,
+      depth : Int32,
+    ) : SourceLayoutGenericArityInfo
+      return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Unknown, source_name) if depth > 64
+
+      name = strip_fully_grouped_type_name(source_name.strip)
+      return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Unknown, name) if name.empty?
+
+      if mapped = @type_param_map[name]?
+        unless mapped == name
+          if split_generic_base_and_args(mapped)
+            return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::AlreadyApplied, name)
+          end
+          return source_layout_generic_arity_info(mapped, owner_name, node, depth + 1)
+        end
+      end
+
+      rooted = name.starts_with?("::")
+      identity = rooted ? strip_absolute_name_prefix(name) : name
+
+      # Match the source validator: nested declarations shadow aliases and
+      # predefined names for unrooted short paths.
+      if !rooted && owner_name && !identity.includes?("::")
+        if nested = nested_type_full_name_in_namespace_chain(owner_name, identity)
+          return source_layout_generic_arity_info_for_identity(nested)
+        end
+      end
+
+      alias_key = rooted ? identity : name
+      unless rooted || @type_aliases.has_key?(alias_key)
+        alias_key = contextual_type_alias_binding(alias_key) || alias_key
+      end
+      if source_alias = @source_annotation_aliases[alias_key]?
+        target, alias_owner, _ = source_alias
+        if split_generic_base_and_args(target)
+          return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::AlreadyApplied, alias_key)
+        end
+        return source_layout_generic_arity_info(target, alias_owner.empty? ? nil : alias_owner, node, depth + 1)
+      elsif target = @type_aliases[alias_key]?
+        if split_generic_base_and_args(target)
+          return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::AlreadyApplied, alias_key)
+        end
+        if target != alias_key && target != identity
+          return source_layout_generic_arity_info(target, owner_name, node, depth + 1)
+        end
+      end
+
+      # Resolve a source-qualified identity when the short lexical lookup did
+      # not identify one directly. The generic base has already passed the
+      # source validator, so fallback/compiler-only names remain non-authority.
+      before = source_declaration_order_for(node, @arena)
+      if resolved = source_annotation_path(name, owner_name || "", before, Set(String).new)
+        return source_layout_generic_arity_info_for_identity(resolved)
+      end
+
+      source_layout_generic_arity_info_for_identity(identity)
+    end
+
+    private def source_layout_generic_arity_info_for_identity(source_name : String) : SourceLayoutGenericArityInfo
+      identity = source_name.strip
+      identity = strip_absolute_name_prefix(identity) if identity.starts_with?("::")
+
+      if template = @generic_templates[identity]?
+        formals = template.type_params
+        if formals.all? { |formal| simple_identifier_token?(formal) }
+          return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Fixed, identity, formals)
+        end
+        return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Unsupported, identity)
+      end
+
+      if module_params = registered_module_type_params(identity)
+        if module_params.all? { |formal| simple_identifier_token?(formal) }
+          return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Fixed, identity, module_params)
+        end
+        return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Unsupported, identity)
+      end
+
+      if metadata = Adamas::Compiler::PredefinedSourceTypes.metadata(identity)
+        if {"Tuple", "NamedTuple", "Union", "Proc"}.includes?(identity)
+          return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Unsupported, identity)
+        end
+        if formals = metadata.type_parameters
+          if formals.all? { |formal| simple_identifier_token?(formal) }
+            return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Fixed, identity, formals)
+          end
+          return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Unsupported, identity)
+        end
+        return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::NonGeneric, identity)
+      end
+
+      if @class_info.has_key?(identity) || @module_defs.has_key?(identity) ||
+         (!!@enum_info && @enum_info.not_nil!.has_key?(identity))
+        return SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::NonGeneric, identity)
+      end
+
+      SourceLayoutGenericArityInfo.new(SourceLayoutGenericArityKind::Unknown, identity)
     end
 
     private def validate_source_layout_alias!(

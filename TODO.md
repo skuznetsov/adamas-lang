@@ -29226,10 +29226,9 @@ changes. No stdlib edits.
   `07ac30f2d84d40c57feb5a5955f763ca3492969c2f4ec58c1f91892c855b46dd`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (235.18s) and bundled 1.18.2 (237.09s). Neither run produces S2.
-- [ ] Admit generic applications using their resolved source declarations
-  and parsed arguments before layout interning. Current witnesses include
-  too many Array arguments, too few Hash arguments, bare Proc notation
-  grouping, and the valid application `Hash(*Tuple(Int32, UInt8))`.
+- [ ] Expand source type splats before checking application arity and
+  retain Proc notation grouping. Crystal accepts
+  `Hash(*Tuple(Int32, UInt8))` as a layout operand.
 - [ ] Check metaclass arguments and constructor visibility in unevaluated
   type expressions. Native storage for addressable Proc slots remains
   a separate layout dependency.
@@ -29264,8 +29263,7 @@ changes. No stdlib edits.
   `de44b54d467d2091b64071e8ac5a543694533c1bd8ad9300df8c88e4090bcf1a`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (214.65s) and bundled 1.18.2 (209.84s). Neither run produces S2.
-- [ ] Validate generic arity on the selected source declaration. Preserve
-  constructor access checks for the selected `.new`, including an allocator
+- [ ] Preserve constructor access checks for the selected `.new`, including an allocator
   generated from a private or protected initializer. Crystal rejects an
   external `typeof(Foo.new)` when the selected constructor is private.
 
@@ -29285,3 +29283,20 @@ changes. No stdlib edits.
 - [ ] Retain the source kind of floating-point generic arguments. Crystal
   accepts a fieldless `Box(3.5)` as an instance layout operand, while the
   existing Adamas resolver reports `undefined constant 3.5`.
+
+### Fixed generic arity in instance layout operands (2026-11-21)
+
+- [x] Check an application against the fixed arity of its selected source
+  declaration before layout interning. Follow bare template aliases and
+  respect lexical and rooted type bindings.
+- Crystal 1.22.3 and fresh S1 agree on the exact sizes and 51 invalid
+  operands in lazy and eager HIR. The parent accepts excess Array arguments,
+  a short Hash argument list, and a rooted Array with excess arguments
+  under a valid lexical homonym.
+- Fresh S1 → S2 at source seal
+  `5e22bd81cb9922cfbe787320dbfb9eac8d60d7296b808bf7522f484bef378842`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (199.42s) and bundled 1.18.2 (209.38s). Neither run produces S2.
+- [ ] Use the same selected template identity for arity checking and
+  layout resolution. An alias of the predefined Array template passes
+  arity checking but still fails resolution as a layout operand.
