@@ -254,6 +254,30 @@ module LayoutNameScope
   end
 end
 
+module LayoutGenericScope
+  class Array(First, Second)
+    @wide : Int64 = 0_i64
+  end
+
+  def self.root_array_bytes
+    instance_sizeof(::Array(Int32))
+  end
+
+  def self.local_array_bytes
+    instance_sizeof(Array(Int32, UInt8))
+  end
+end
+
+class LayoutFormalOwner(T)
+  class Hash(Only)
+    @wide : Int64 = 0_i64
+  end
+
+  def self.bytes
+    instance_sizeof((T))
+  end
+end
+
 macro bytes(type)
   instance_sizeof({{ type }})
 end
@@ -291,6 +315,11 @@ LibC.exit(64) unless instance_sizeof(Reference) == 4
 LibC.exit(65) unless instance_sizeof(Object) == 4
 LibC.exit(66) unless instance_sizeof(Union(Child, Other)) == 24
 LibC.exit(67) unless LayoutNameScope.bytes == 4
+LibC.exit(68) unless instance_sizeof(Array(Int32)) == 4
+LibC.exit(69) unless LayoutGenericScope.root_array_bytes == 4
+LibC.exit(70) unless LayoutGenericScope.local_array_bytes == 16
+LibC.exit(71) unless instance_sizeof(Hash(Int32, UInt8)) == 4
+LibC.exit(72) unless LayoutFormalOwner(::Hash(Int32, UInt8)).bytes == 4
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24

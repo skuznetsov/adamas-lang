@@ -47063,11 +47063,14 @@ module Adamas::HIR
     # the B1a pre-lowering fixpoint above and the B1c on-demand path in
     # type_size. Returns true only when a monomorphization was performed.
     private def try_monomorphize_layout_candidate(type_name : String, *, reference_instance : Bool = false) : Bool
-      resolved = resolve_type_alias_chain(type_name)
+      resolved = resolve_type_alias_chain_no_context(type_name)
       return false if resolved != type_name && @class_info.has_key?(resolved)
       split = split_generic_base_and_args(resolved)
       return false unless split
-      template_base = resolve_generic_template_base(split.base)
+      # Layout requests use canonical descriptor names. A predefined root
+      # type retains its identity even when its standard-library template has
+      # not been loaded. A same-named nested template cannot supply its layout.
+      template_base = predefined_source_namespace?(split.base) ? split.base : resolve_generic_template_base(split.base)
       # Magic bases have dedicated layout paths (StaticArray sizes via the
       # sa_size branch in type_size, Tuple via hir_tuple_element_offsets,
       # Proc/Pointer are words) — class_info monomorphization is wrong for
@@ -47085,7 +47088,7 @@ module Adamas::HIR
       return false unless template && template.is_struct != reference_instance
       type_args = split_generic_type_args(split.args)
       return false if type_args.empty?
-      monomorphize_generic_class(split.base, type_args, resolved)
+      monomorphize_generic_class(template_base, type_args, resolved)
       true
     end
 
@@ -100439,7 +100442,7 @@ module Adamas::HIR
         names = node.args.flat_map do |expr|
           value = lower_expr(context, expr)
           source_block_result_value_facts(context, value).map do |type, literal|
-            proc_source_type_name(type, literal)
+            root_anchored_canonical_type_name(proc_source_type_name(type, literal))
           end
         end
         names.empty? ? "NoReturn" : names.uniq.join(" | ")
@@ -100452,7 +100455,12 @@ module Adamas::HIR
 
     private def instance_size_for_type_name(source : String, owner : String?, node : Adamas::Compiler::Frontend::Node) : Int64
       validate_source_type_annotation!(source, owner, node, use: SourceTypeAnnotationUse::LayoutOperand)
-      name = strip_fully_grouped_type_name(substitute_type_params_in_type_name(source.strip))
+      operand = strip_fully_grouped_type_name(source.strip)
+      name = if (binding = @type_param_map[operand]?) && binding != operand
+               root_anchored_canonical_type_name(binding)
+             else
+               strip_fully_grouped_type_name(substitute_type_params_in_type_name(operand))
+             end
       name = owner if owner && name == "self"
       name = strip_fully_grouped_type_name(resolve_type_alias_chain(name, preserve_abstract_int: true))
       if proc_annotation_has_type_literal_arm?(name)
@@ -169476,7 +169484,7 @@ module Adamas::HIR
         return result
       end
 
-      if !lookup_name.empty? && !lookup_has_ns
+      if !absolute_name && !lookup_name.empty? && !lookup_has_ns
         if current = @current_class
           current_base = if info = split_generic_base_and_args(current)
                            info.base
@@ -169550,7 +169558,7 @@ module Adamas::HIR
           # has no template, try qualifying with the current class's base namespace
           # (e.g. "Channel::SelectContext"). This handles private nested generics
           # referenced from within the parent generic's monomorphized methods.
-          if !base_name.includes?("::") && (current = @current_class)
+          if !absolute_name && !base_name.includes?("::") && (current = @current_class)
             current_base = if cinfo = split_generic_base_and_args(current)
                              cinfo.base
                            else
@@ -169633,7 +169641,7 @@ module Adamas::HIR
         end
         if substituted_name != lookup_name
           # Types changed - recurse with new name
-          result = type_ref_for_name(substituted_name)
+          result = type_ref_for_name(absolute_name ? "::#{substituted_name}" : substituted_name)
           store_type_cache(cache_key, result)
           return result
         end

@@ -29250,3 +29250,21 @@ changes. No stdlib edits.
 - [ ] Restore inferred results after lazily lowering explicit parent calls.
   An unannotated parent with default arguments can still lose the result of
   `super()` even when its empty argument list is parsed correctly.
+
+### Nominal ownership of instance layout queries (2026-11-20)
+
+- [x] Preserve root-bound generic arguments and the result identities
+  selected by `typeof` before resolving instance layout. Resolve an already
+  selected generic template without rebinding it under a nested homonym.
+- The instance-size regression agrees with Crystal 1.22.3 in lazy and eager
+  HIR, including all 45 rejection cases. A separate same-name class witness
+  also matches Crystal. The parent gives the nested class's size for a
+  formal bound to the root class.
+- Fresh S1 → S2 at source seal
+  `de44b54d467d2091b64071e8ac5a543694533c1bd8ad9300df8c88e4090bcf1a`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (214.65s) and bundled 1.18.2 (209.84s). Neither run produces S2.
+- [ ] Validate generic arity on the selected source declaration. Preserve
+  constructor access checks for the selected `.new`, including an allocator
+  generated from a private or protected initializer. Crystal rejects an
+  external `typeof(Foo.new)` when the selected constructor is private.
