@@ -29685,3 +29685,16 @@ changes. No stdlib edits.
   `e34850d63278f855295f731835f49eba9909e80f95d7a0be3c9730f31162245c`
   reaches the existing pending `CLI#run_check` result on installed stdlib
   1.22.3 (207.70s) and bundled stdlib 1.18.2 (209.89s). Neither run produces S2.
+
+### Preserve parser-owned macro literal text (2026-11-21)
+
+- [x] Read the parsed text of a macro piece in both expansion paths.
+  Its token span may stop before whitespace or use raw bytes that still
+  contain escape and whitespace-trimming markers.
+- The frozen parent compiles the regression but exits 11. Crystal 1.22.3
+  and fresh S1 exit 0. The macro text and adjacent source-result regressions
+  pass in lazy and eager HIR.
+- Fresh S1 → S2 at source seal
+  `565addfc437a78d9306f69a667d64801b22ccb4e7abc31815cb62a5a4c115a02`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (211.36s) and bundled stdlib 1.18.2 (208.77s). Neither run produces S2.

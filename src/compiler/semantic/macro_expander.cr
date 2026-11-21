@@ -2130,27 +2130,6 @@ module Adamas
           provider.call(block_id) || ""
         end
 
-        private def macro_piece_text(piece : MacroPiece) : String?
-          # Parser text has already applied macro escapes and trim markers.
-          # A source span records provenance; it must not undo that decoding.
-          if text = piece.text
-            return text
-          end
-          if source = @macro_source
-            if span = piece.span
-              start = span.start_offset
-              length = span.end_offset - span.start_offset
-              if length > 0 && start >= 0 && start < source.bytesize
-                if start + length > source.bytesize
-                  length = source.bytesize - start
-                end
-                return source.byte_slice(start, length)
-              end
-            end
-          end
-          piece.text
-        end
-
         # Evaluate annotation() call and return MacroAnnotationValue or MacroArrayValue
         private def evaluate_annotation_to_macro_value(
           obj_id : ExprId,
@@ -2407,7 +2386,7 @@ module Adamas
               when .text?
                 STDERR.puts "[MACRO_BODY_PHASE] phase=text idx=#{index}" if debug_macro_body
                 # Plain text - append as-is
-                if text = macro_piece_text(piece)
+                if text = piece.text_content(@macro_source)
                   str << text
                 end
                 index += 1
@@ -3991,7 +3970,7 @@ module Adamas
 
               case piece.kind
               when .text?
-                if text = macro_piece_text(piece)
+                if text = piece.text_content(@macro_source)
                   str << text
                 end
                 index += 1

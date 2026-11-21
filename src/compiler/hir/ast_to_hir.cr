@@ -38159,22 +38159,12 @@ module Adamas::HIR
       control_stack = [] of {Bool, Bool, Bool} # {parent_active, branch_taken, active}
       active = true
       source = source_for_arena(@arena)
-      bytesize = source ? source.bytesize : 0
 
       node.pieces.each do |piece|
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
           next unless active
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            next if length <= 0
-            next if start < 0 || start >= bytesize
-            if start + length > bytesize
-              length = bytesize - start
-            end
-            texts << source.byte_slice(start, length)
-          elsif text = piece.text
+          if text = piece.text_content(source)
             texts << text
           end
         when Adamas::Compiler::Frontend::MacroPiece::Kind::ControlStart
@@ -99893,19 +99883,12 @@ module Adamas::HIR
       expander = macro_expander_for_current_context
 
       source = source_for_arena(@arena)
-      bytesize = source ? source.bytesize : 0
       builder = String::Builder.new
 
       pieces.each do |piece|
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            next if length <= 0 || start < 0 || start >= bytesize
-            length = bytesize - start if start + length > bytesize
-            builder << source.byte_slice(start, length)
-          elsif text = piece.text
+          if text = piece.text_content(source)
             builder << text
           end
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Expression
@@ -99935,19 +99918,12 @@ module Adamas::HIR
       expander = macro_expander_for_current_context
 
       source = source_for_arena(@arena)
-      bytesize = source ? source.bytesize : 0
       builder = String::Builder.new
 
       pieces.each do |piece|
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            next if length <= 0 || start < 0 || start >= bytesize
-            length = bytesize - start if start + length > bytesize
-            builder << source.byte_slice(start, length)
-          elsif text = piece.text
+          if text = piece.text_content(source)
             builder << text
           end
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Expression
@@ -100016,7 +99992,6 @@ module Adamas::HIR
       ctx : LoweringContext?,
     ) : String?
       source = source_for_arena(@arena)
-      bytesize = source ? source.bytesize : 0
       builder = String::Builder.new
       i = 0
 
@@ -100025,14 +100000,7 @@ module Adamas::HIR
 
         case piece.kind
         when Adamas::Compiler::Frontend::MacroPiece::Kind::Text
-          if source && (span = piece.span)
-            start = span.start_offset
-            length = span.end_offset - span.start_offset
-            if length > 0 && start >= 0 && start < bytesize
-              length = bytesize - start if start + length > bytesize
-              builder << source.byte_slice(start, length)
-            end
-          elsif text = piece.text
+          if text = piece.text_content(source)
             builder << text
           end
           i += 1

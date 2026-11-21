@@ -693,6 +693,17 @@ module Adamas
         getter span : Span?
         getter macro_var_name : String?
 
+        # Parser text preserves whitespace and applies escapes and trim markers.
+        # Span-only pieces can still recover their text from the owning source.
+        def text_content(source : String?) : String?
+          return text if text = @text
+          return unless source && (span = @span)
+          start = span.start_offset
+          finish = Math.min(span.end_offset, source.bytesize)
+          return unless start >= 0 && start < finish
+          source.byte_slice(start, finish - start)
+        end
+
         def self.text(value : String, span : Span? = nil)
           new(Kind::Text, value, nil, nil, false, false, nil, nil, span, nil)
         end
