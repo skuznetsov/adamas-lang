@@ -29122,3 +29122,19 @@ changes. No stdlib edits.
   `2b43e547c4bb2fc294ffbbd04d8b059cc71a7d6b4503cecea86300187e12f9c8`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (202.09s) and bundled 1.18.2 (206.02s). Neither run produces S2.
+
+### C union member storage (2026-11-20)
+
+- [x] Register C unions as C aggregates, retain zero offsets for overlapping
+  members through layout refresh, and align the largest member size to the
+  largest member alignment. Use the resulting layout for inline class and
+  C aggregate fields.
+- Crystal 1.22.3 and Adamas agree on sizes, offsets, canaries, wide reads
+  after narrow writes, and field copies in lazy and eager HIR. The previous
+  S1 cannot resolve the union setter. A layout-only build without the MIR
+  forwarding correction reads the wrong wide value after the narrow store.
+- Fresh S1 → S2 at source seal
+  `822ce9a5975756d24128b2f3d4e0373f5ebc6f2e1bda4d80540e5253fe5577fc`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (204.85s) and bundled 1.18.2 (205.55s). Neither run produces S2.
+- [ ] Qualify platform-specific by-value FFI call and result ABI for C unions.

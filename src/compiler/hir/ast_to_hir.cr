@@ -3607,6 +3607,8 @@ module Adamas::HIR
     @module_class_vars : Hash(String, Array(ClassVarInfo))
     # Track lib struct/union types for field access lowering.
     @lib_structs : Set(String)
+    # C union members share storage starting at byte zero.
+    @lib_unions = Set(String).new
     # Exact lib structs declared with the `@[Packed]` annotation.
     # This is consumed only by C aggregate geometry; ordinary Crystal structs,
     # unions, and unrelated annotations retain their existing layout rules.
@@ -29122,6 +29124,7 @@ module Adamas::HIR
       base_offset = is_struct ? 0 : 4
       return base_offset if ivars.empty?
 
+      overlapping = class_name && @lib_unions.includes?(class_name)
       offset = base_offset
       new_ivars = Array(IVarInfo).new(ivars.size)
       ivar_idx = 0
@@ -29135,16 +29138,17 @@ module Adamas::HIR
                         canonical_ivar_storage_type_ref(ivar.type, @current_class, ivar.name)
                       end
           inline_tuple = inline_small_scalar_tuple_class_field?(ivar_type, is_struct, is_c_struct)
-          offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
+          field_offset = overlapping ? 0 : align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
           new_ivars << IVarInfo.new(
             ivar.name,
             ivar_type,
-            offset,
+            field_offset,
             default_source: ivar.default_source,
             inline_small_scalar_tuple: inline_tuple
           )
-          offset += class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct,
+          field_end = field_offset + class_ivar_storage_size(ivar_type, class_name, is_struct, is_c_struct,
             inline_small_scalar_tuple: inline_tuple)
+          offset = overlapping ? Math.max(offset, field_end) : field_end
         end
         ivar_idx += 1
       end
@@ -43961,7 +43965,10 @@ module Adamas::HIR
         end
       end
       trace_class_exit = debug_env_filter_match?("DEBUG_CLASS_EXIT_PHASE", class_name, source_path_for(@arena) || "")
-      validate_implicit_module_declaration_kind(class_name, node.is_struct == true ? "struct" : "class")
+      lib_union = node.is_union == true && @lib_structs.includes?(class_name)
+      is_struct = node.is_struct == true || lib_union
+      @lib_unions.add(class_name) if lib_union
+      validate_implicit_module_declaration_kind(class_name, is_struct ? "struct" : "class")
       STDERR.puts "[CLASS_EXIT] class=#{class_name} phase=enter" if trace_class_exit
       register_reopened_nested_type_name(class_name)
       old_class = @current_class
@@ -43971,7 +43978,7 @@ module Adamas::HIR
         active_is_generic = active_type_params.size > 0
       end
       active_frame = ActiveClassDeclarationFrame.new(
-        class_name, node, @arena, node.is_struct == true, node.is_union == true, active_is_generic
+        class_name, node, @arena, is_struct, node.is_union == true, active_is_generic
       )
       @current_class = class_name
       @active_class_declaration_frames << active_frame
@@ -43995,7 +44002,6 @@ module Adamas::HIR
         if env_get("DEBUG_RECORD_CLASS") && class_name.ends_with?("FileEntry")
           STDERR.puts "[DEBUG_RECORD_CLASS] class_name=#{class_name} current=#{@current_class || "(none)"}"
         end
-        is_struct = node.is_struct == true
         record_nested_type_names(class_name, registration_body)
         generic_template_registered = false
 
@@ -46796,6 +46802,7 @@ module Adamas::HIR
           next if info.ivars.empty?
           registered_c_struct = info.is_struct && @lib_structs.includes?(class_name)
           is_c_struct = registered_c_struct || info.name.starts_with?("LibC::") || info.name.includes?("::Lib")
+          overlapping = registered_c_struct && @lib_unions.includes?(class_name)
 
           # Recompute all offsets and total size from scratch
           new_ivars = [] of IVarInfo
@@ -46815,12 +46822,13 @@ module Adamas::HIR
               end
             end
             inline_tuple = inline_small_scalar_tuple_class_field?(ivar_type, info.is_struct, is_c_struct)
-            offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
-            new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
+            field_offset = overlapping ? 0 : align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
+            new_ivars << IVarInfo.new(ivar.name, ivar_type, field_offset,
               default_source: ivar.default_source,
               inline_small_scalar_tuple: inline_tuple)
-            offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct,
+            field_end = field_offset + class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct,
               inline_small_scalar_tuple: inline_tuple)
+            offset = overlapping ? Math.max(offset, field_end) : field_end
             ivar_idx += 1
           end
           layout_owner_context_restore(saved_ctx)
@@ -46901,6 +46909,7 @@ module Adamas::HIR
       return if info.ivars.empty?
       registered_c_struct = info.is_struct && @lib_structs.includes?(class_name)
       is_c_struct = registered_c_struct || info.name.starts_with?("LibC::") || info.name.includes?("::Lib")
+      overlapping = registered_c_struct && @lib_unions.includes?(class_name)
       offset = info.is_struct ? 0 : 4
       new_ivars = [] of IVarInfo
       source_ivars = info.ivars
@@ -46911,12 +46920,13 @@ module Adamas::HIR
         @layout_ivar_context = ivar.name
         ivar_type = authoritative_ivar_storage_type_ref(ivar, class_name)
         inline_tuple = inline_small_scalar_tuple_class_field?(ivar_type, info.is_struct, is_c_struct)
-        offset = align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
-        new_ivars << IVarInfo.new(ivar.name, ivar_type, offset,
+        field_offset = overlapping ? 0 : align_offset(offset, type_alignment(ivar_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
+        new_ivars << IVarInfo.new(ivar.name, ivar_type, field_offset,
           default_source: ivar.default_source,
           inline_small_scalar_tuple: inline_tuple)
-        offset += class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct,
+        field_end = field_offset + class_ivar_storage_size(ivar_type, class_name, info.is_struct, is_c_struct,
           inline_small_scalar_tuple: inline_tuple)
+        offset = overlapping ? Math.max(offset, field_end) : field_end
         ivar_idx += 1
       end
       layout_owner_context_restore(saved_ctx)
@@ -68441,6 +68451,7 @@ module Adamas::HIR
         @lib_structs.each do |struct_name|
           info = @class_info[struct_name]?
           next unless info && info.is_struct && !info.ivars.empty?
+          overlapping = @lib_unions.includes?(struct_name)
 
           # Recompute size from fields using current (possibly updated) type sizes
           offset = 0_i32
@@ -68450,10 +68461,11 @@ module Adamas::HIR
           offsets_changed = false
           while ivar_idx < source_ivars.size
             ivar = source_ivars[ivar_idx]
-            offset = align_offset(offset, type_alignment(ivar.type, true, struct_name))
-            offsets_changed ||= offset != ivar.offset
-            new_ivars << IVarInfo.new(ivar.name, ivar.type, offset, ivar.default_source)
-            offset += field_storage_size(ivar.type, true)
+            field_offset = overlapping ? 0 : align_offset(offset, type_alignment(ivar.type, true, struct_name))
+            offsets_changed ||= field_offset != ivar.offset
+            new_ivars << IVarInfo.new(ivar.name, ivar.type, field_offset, ivar.default_source)
+            field_end = field_offset + field_storage_size(ivar.type, true)
+            offset = overlapping ? Math.max(offset, field_end) : field_end
             ivar_idx += 1
           end
 
@@ -100439,8 +100451,7 @@ module Adamas::HIR
       end
       canonical_name = type ? get_type_name_from_ref(type) : name
       info = @class_info[canonical_name]?
-      # C unions use a ClassInfo entry in the frontend, but lib declarations
-      # cannot denote Crystal class instances.
+      # Lib declarations cannot denote Crystal class instances.
       if info && !info.is_struct && info.size >= 4 && !@lib_structs.includes?(info.name)
         return reference_instance_layout_size(canonical_name, info)
       end
