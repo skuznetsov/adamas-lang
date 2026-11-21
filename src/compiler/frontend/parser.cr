@@ -5459,6 +5459,7 @@ module Adamas
         # instance_sizeof accepts one type and never evaluates a value operand.
         private def parse_instance_sizeof_argument(keyword : Token) : ExprId
           skip_type_list_continuation
+          start_index = @index
           start = current_token
           if start.kind == Token::Kind::Identifier && !is_constant_name?(start.slice)
             emit_unexpected(start)
@@ -5479,9 +5480,37 @@ module Adamas
           end
 
           close = current_token
+          type = mask_layout_type_comments(type, start_index, start.span.start_offset)
           advance
           arg = @arena.add_typed(IdentifierNode.new(start.span, @string_pool.intern(type)))
           @arena.add_typed(SizeofNode.new(keyword.span.cover(close.span), [arg] + typeofs, instance: true))
+        end
+
+        private def mask_layout_type_comments(type : Slice(UInt8), start_index : Int32, start_offset : Int32) : Slice(UInt8)
+          hash = '#'.ord.to_u8
+          return type unless type.includes?(hash)
+
+          adjusted = nil.as(Slice(UInt8)?)
+          covered_end = 0
+          (start_index..@index).each do |index|
+            token = @tokens[index]
+            next if token.kind == Token::Kind::Comment
+
+            # The ordinary token buffer drops comments. They lie in gaps
+            # between token spans, which still cover hashes inside literals.
+            gap_end = Math.min(token.span.start_offset - start_offset, type.size)
+            if gap_end > covered_end
+              gap = type[covered_end, gap_end - covered_end]
+              if comment = gap.index(hash)
+                # Preserve the byte positions of the retained typeof ASTs.
+                copy = adjusted ||= type.dup
+                copy[covered_end + comment, gap.size - comment].fill(' '.ord.to_u8)
+              end
+            end
+            covered_end = Math.max(covered_end, token.span.end_offset - start_offset)
+            break if covered_end >= type.size
+          end
+          adjusted || type
         end
 
         # Annotation generics and tuples retain their spelling. Keep any typeof

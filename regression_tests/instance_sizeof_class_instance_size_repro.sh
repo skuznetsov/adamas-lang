@@ -440,6 +440,15 @@ LibC.exit(93) unless instance_sizeof(::LayoutAliasSplatDeclaration::Nested) == i
 LibC.exit(94) unless instance_sizeof(::LayoutAliasSplatDeclaration::Wrapped) == instance_sizeof(::LayoutAliasSplatDeclaration::Holder(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8)))
 LibC.exit(95) unless LayoutAliasSplatUse.expanded_bytes == instance_sizeof(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8))
 LibC.exit(96) unless instance_sizeof(::LayoutAliasSplatDeclaration::ForwardChain) == instance_sizeof(::LayoutAliasSplatDeclaration::Pair(::Int64, ::UInt8))
+LibC.exit(97) unless instance_sizeof(Child | # LCA is Wide.
+  Wide) == 24
+LibC.exit(98) unless instance_sizeof(Box( # The text | ) , .class é is trivia.
+  typeof(child))) == 16
+LibC.exit(99) unless instance_sizeof(Box(UInt8 # Keep the type before this comment.
+)) == 8
+LibC.exit(100) unless instance_sizeof(Box( # Ignore these delimiters: }, .class é.
+  typeof('#') # Keep the character literal.
+)) == instance_sizeof(Box(Char))
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24
@@ -622,6 +631,8 @@ reject applied_array_alias_arguments 'LibC.exit(instance_sizeof(AppliedLayoutArr
 reject alias_splat_raw_arity $'alias InvalidLayoutAliasSplatArity = LayoutAliasSplatDeclaration::Pair(*Tuple(Int64, UInt8))\nLibC.exit(instance_sizeof(InvalidLayoutAliasSplatArity))' "$wrong_arity"
 reject alias_splat_formal_global_collision $'class T\nend\nclass AliasFormalPair(A, B)\nend\nclass AliasFormalOwner(T)\n  alias Expanded = AliasFormalPair(*Tuple(T), UInt8)\nend\nLibC.exit(instance_sizeof(AliasFormalOwner::Expanded))' 'undefined constant T'
 reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
+reject commented_missing_type $'LibC.exit(instance_sizeof(Box( # invalid type argument\n  MissingLayoutType)))' 'undefined constant.*MissingLayoutType'
+reject commented_struct_arm $'LibC.exit(instance_sizeof(Child | # invalid union arm\n  Pair))' "$class_only"
 reject alias_splat_formal_nested_collision $'class AliasNestedPair(A, B)\nend\nclass AliasNestedFormal(T)\n  class T\n  end\n  alias Expanded = AliasNestedPair(*Tuple(T), UInt8)\nend\nLibC.exit(instance_sizeof(AliasNestedFormal::Expanded))' 'undefined constant T'
 
 reject splat_non_tuple 'LibC.exit(instance_sizeof(::Hash(*Int32, UInt8)))' 'splat must be a Tuple'

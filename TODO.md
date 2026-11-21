@@ -29363,9 +29363,19 @@ changes. No stdlib edits.
   `4c28b6e42272ba307623ceca825ddbfe19fb7358b959494c8dbaff57c55ce215`
   stops at the existing pending `CLI#run_check` result on installed 1.22.3
   (203.74s) and bundled 1.18.2 (209.18s). Neither run produces S2.
+- [x] Ignore comments in the source spelling of layout operands while
+  preserving byte positions for retained `typeof` expressions.
+  Crystal 1.22.3 and fresh S1 agree on the exact-size controls and 65
+  rejected operands in lazy and eager HIR. The positive suite also passes
+  with parser trivia retained, including a hash inside a character literal.
+- Fresh S1 → S2 at source seal
+  `7f6f15cb9a4593a0e027fc89992d378824304c625be071d311649a8d224e6832`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (206.90s) and bundled 1.18.2 (213.72s). Neither run produces S2.
 - [ ] Check metaclass arguments and constructor visibility in unevaluated
   type expressions. Native storage for addressable Proc slots remains
-  a separate layout dependency.
+  a separate layout dependency. With an empty prelude, a cold layout of
+  `Box(typeof("#"))` also fails to materialize its reference argument.
 
 ### Whitespace and argument boundaries in super calls (2026-11-20)
 
