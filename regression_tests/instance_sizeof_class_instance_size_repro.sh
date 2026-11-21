@@ -236,6 +236,23 @@ alias WideAlias = Wide
 alias WideClass = Wide.class
 alias Word = Int32
 alias ForeignChoice = Foreign::Choice
+alias AbstractReference = Reference
+
+module LayoutNameScope
+  class Reference
+  end
+
+  class ConcreteReference < Reference
+  end
+
+  def self.bytes
+    instance_sizeof(Reference | ConcreteReference)
+  end
+
+  def self.rejected_bytes
+    instance_sizeof(::AbstractReference | ConcreteReference)
+  end
+end
 
 macro bytes(type)
   instance_sizeof({{ type }})
@@ -270,6 +287,10 @@ LibC.exit(35) unless instance_sizeof(typeof(child) | Other) == 24
 LibC.exit(36) unless instance_sizeof(Box(typeof (child))) == 16
 LibC.exit(39) unless instance_sizeof(Tag({typeof: Tiny})) == 4
 LibC.exit(40) unless instance_sizeof(Child | NoReturn) == 32
+LibC.exit(64) unless instance_sizeof(Reference) == 4
+LibC.exit(65) unless instance_sizeof(Object) == 4
+LibC.exit(66) unless instance_sizeof(Union(Child, Other)) == 24
+LibC.exit(67) unless LayoutNameScope.bytes == 4
 
 ordinary = OrdinaryClassMethod.new(5_i64, 1_u8)
 LibC.exit(37) unless instance_sizeof(typeof(ordinary.class)) == 24
@@ -424,6 +445,19 @@ reject grouped_typeof_metaclass 'LibC.exit(instance_sizeof((typeof((local.class)
 reject typeof_class_literal 'LibC.exit(instance_sizeof(typeof(Child)))' "$class_only"
 reject typeof_symbol 'LibC.exit(instance_sizeof(typeof(:tag)))' "$class_only"
 reject unapplied_generic 'LibC.exit(instance_sizeof(Box))' 'uninstantiated generic'
+unstorable_union="can't use .* in unions yet"
+unstorable_argument="can't use .* as generic type argument yet"
+reject reference_union 'LibC.exit(instance_sizeof(Reference | Child))' "$unstorable_union"
+reject object_union 'LibC.exit(instance_sizeof(Child | ::Object))' "$unstorable_union"
+reject alias_bottom_union 'LibC.exit(instance_sizeof((AbstractReference | NoReturn)))' "$unstorable_union"
+reject duplicate_union 'LibC.exit(instance_sizeof(Reference | Reference))' "$unstorable_union"
+reject duplicate_union_alias $'alias DuplicateReference = Reference | Reference\nLibC.exit(instance_sizeof(DuplicateReference))' "$unstorable_union"
+reject rooted_alias_union 'LibC.exit(LayoutNameScope.rejected_bytes)' "$unstorable_union"
+reject nilable_reference 'LibC.exit(instance_sizeof(Reference?))' "$unstorable_union"
+reject unapplied_generic_union 'LibC.exit(instance_sizeof(Box | Box(Int32)))' "$unstorable_union"
+reject explicit_union 'LibC.exit(instance_sizeof(Union(Child, ::Reference)))' "$unstorable_argument"
+reject nested_reference_argument 'LibC.exit(instance_sizeof(Box(Reference)))' "$unstorable_argument"
+reject nested_reference_union 'LibC.exit(instance_sizeof(Box(Reference | Child)))' "$unstorable_union"
 reject missing_type 'LibC.exit(instance_sizeof(Missing))' 'undefined constant'
 reject value_operand 'LibC.exit(instance_sizeof(local))' "$syntax"
 reject empty_operand 'LibC.exit(instance_sizeof())' "$syntax"

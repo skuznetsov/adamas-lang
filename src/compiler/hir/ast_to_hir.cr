@@ -3164,6 +3164,10 @@ module Adamas::HIR
         end
       end
 
+      registered_module_type_params(base)
+    end
+
+    private def registered_module_type_params(base : String) : Array(String)?
       ensure_module_defs_stripped_lookup
       module_keys = [] of String
       module_keys << base if @module_defs.has_key?(base)
@@ -76871,6 +76875,14 @@ module Adamas::HIR
     end
 
     private def resolve_contextual_type_alias_name(name : String) : String?
+      if key = contextual_type_alias_binding(name)
+        target = @type_aliases[key]?
+        return target if target && target != name
+      end
+      nil
+    end
+
+    private def contextual_type_alias_binding(name : String) : String?
       return nil if name.empty? || name.includes?("::")
       # Never shadow built-in/top-level type names via contextual alias fallback.
       # Otherwise a single alias like `LibC::Char = UInt8` can leak globally and
@@ -76884,16 +76896,12 @@ module Adamas::HIR
       return nil unless matches
 
       if key = resolve_contextual_alias_key(matches, name)
-        target = @type_aliases[key]?
-        return nil if target.nil? || target == name
-        return target
+        return key
       end
 
       return nil unless matches.size == 1
       return nil if contextual_alias_shadowed_by_type?(matches, name)
-      target = @type_aliases[matches[0]]?
-      return nil if target.nil? || target == name
-      target
+      matches[0]
     end
 
     # A unique alias suffix is only a fallback for names that lexical lookup
@@ -100443,7 +100451,7 @@ module Adamas::HIR
     end
 
     private def instance_size_for_type_name(source : String, owner : String?, node : Adamas::Compiler::Frontend::Node) : Int64
-      validate_source_type_annotation!(source, owner, node)
+      validate_source_type_annotation!(source, owner, node, use: SourceTypeAnnotationUse::LayoutOperand)
       name = strip_fully_grouped_type_name(substitute_type_params_in_type_name(source.strip))
       name = owner if owner && name == "self"
       name = strip_fully_grouped_type_name(resolve_type_alias_chain(name, preserve_abstract_int: true))
@@ -162194,6 +162202,13 @@ module Adamas::HIR
       proc_literal_predefined_source_type?(normalized) || type_name_exists?(normalized)
     end
 
+    private enum SourceTypeAnnotationUse
+      Identity
+      LayoutOperand
+      UnionMember
+      GenericArgument
+    end
+
     # Unlike type_ref_for_name, this walk never treats a failed nominal lookup
     # as a usable pointer placeholder. It follows source aliases and checks all
     # type children before annotation_type_ref is allowed to intern anything.
@@ -162202,6 +162217,8 @@ module Adamas::HIR
       owner_name : String?,
       node : Adamas::Compiler::Frontend::Node,
       depth : Int32 = 0,
+      *,
+      use : SourceTypeAnnotationUse = SourceTypeAnnotationUse::Identity,
     ) : Nil
       if depth > 64
         raise LoweringError.new("recursive source type annotation #{source_name}", node)
@@ -162215,37 +162232,38 @@ module Adamas::HIR
       if name.empty?
         raise LoweringError.new("undefined constant #{source_name}", node)
       end
+      operand_use = use.identity? ? use : SourceTypeAnnotationUse::LayoutOperand
+      union_use = use.identity? ? use : SourceTypeAnnotationUse::UnionMember
+      argument_use = use.identity? ? use : SourceTypeAnnotationUse::GenericArgument
 
       if mapped = @type_param_map[name]?
         unless mapped == name
-          validate_source_type_annotation!(mapped, owner_name, node, depth + 1)
+          if use.identity?
+            validate_source_type_annotation!(mapped, owner_name, node, depth + 1)
+          else
+            # Formal bindings already name types in the caller's scope.
+            with_canonical_type_scope do
+              validate_source_type_annotation!(mapped, nil, node, depth + 1, use: use)
+            end
+          end
           return
         end
       end
 
       if name == "self" || name == "Self"
         if owner_name
-          validate_source_type_annotation!(owner_name, owner_name, node, depth + 1)
+          validate_source_type_annotation!(owner_name, owner_name, node, depth + 1, use: use)
           return
         end
         raise LoweringError.new("undefined constant #{name}", node)
       end
 
-      if name.ends_with?('?')
-        validate_source_type_annotation!(name[0, name.bytesize - 1], owner_name, node, depth + 1)
-        return
-      end
-      if name.ends_with?('*') && proc_type_argument_names(name).nil?
-        validate_source_type_annotation!(name[0, name.bytesize - 1].strip, owner_name, node, depth + 1)
-        return
-      end
-
       if proc_arguments = proc_type_argument_names(name)
         # Proc(...) and arrow signatures are alternate spellings of the Proc
         # generic type; validate its source base as well as every input/result.
-        validate_source_type_annotation!("Proc", owner_name, node, depth + 1)
+        validate_source_type_annotation!("Proc", owner_name, node, depth + 1, use: operand_use)
         proc_arguments.each do |argument|
-          validate_source_type_annotation!(argument, owner_name, node, depth + 1)
+          validate_source_type_annotation!(argument, owner_name, node, depth + 1, use: argument_use)
         end
         return
       end
@@ -162253,26 +162271,34 @@ module Adamas::HIR
       union_members = split_union_type_name(name)
       if union_members.size > 1
         union_members.each do |member|
-          validate_source_type_annotation!(member, owner_name, node, depth + 1)
+          validate_source_type_annotation!(member, owner_name, node, depth + 1, use: union_use)
         end
+        return
+      end
+      if name.ends_with?('?')
+        validate_source_type_annotation!(name[0, name.bytesize - 1], owner_name, node, depth + 1, use: union_use)
+        return
+      end
+      if name.ends_with?('*')
+        validate_source_type_annotation!(name[0, name.bytesize - 1].strip, owner_name, node, depth + 1, use: argument_use)
         return
       end
 
       if name.ends_with?(".class") || name.ends_with?(".metaclass")
         suffix_size = name.ends_with?(".metaclass") ? 10 : 6
-        validate_source_type_annotation!(name[0, name.bytesize - suffix_size], owner_name, node, depth + 1)
+        validate_source_type_annotation!(name[0, name.bytesize - suffix_size], owner_name, node, depth + 1, use: operand_use)
         return
       end
 
       if generic = split_generic_base_and_args(name)
         # Compiler generic-base tables are fallback resolution hints, not proof
         # that the Crystal source program declared a usable base type.
-        validate_source_type_annotation!(generic.base, owner_name, node, depth + 1)
+        validate_source_type_annotation!(generic.base, owner_name, node, depth + 1, use: operand_use)
         split_generic_type_args(generic.args).each do |argument|
           if generic.base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
-            validate_source_type_annotation!(entry[1], owner_name, node, depth + 1)
+            validate_source_type_annotation!(entry[1], owner_name, node, depth + 1, use: argument_use)
           elsif !value_literal_name?(argument) && numeric_constant_type_arg(argument).nil?
-            validate_source_type_annotation!(argument, owner_name, node, depth + 1)
+            validate_source_type_annotation!(argument, owner_name, node, depth + 1, use: argument_use)
           end
         end
         return
@@ -162280,30 +162306,38 @@ module Adamas::HIR
 
       if owner_name && !name.includes?("::")
         if nested_name = nested_type_full_name_in_namespace_chain(owner_name, name)
-          validate_source_type_annotation!(nested_name, owner_name, node, depth + 1)
+          validate_source_type_annotation!(nested_name, owner_name, node, depth + 1, use: use)
           return
         end
       end
 
       # Nested classes and structs are registered as identity aliases; those
       # entries name the type itself and are checked as types below.
-      if (alias_target = @type_aliases[name]?) && alias_target != name
-        validate_source_type_annotation!(alias_target, owner_name, node, depth + 1)
-        return
+      rooted = name.starts_with?("::")
+      alias_key = rooted && !use.identity? ? strip_absolute_name_prefix(name) : name
+      unless rooted || @type_aliases.has_key?(alias_key)
+        alias_key = contextual_type_alias_binding(alias_key) || alias_key
       end
-      if contextual_alias = resolve_contextual_type_alias_name(name)
-        validate_source_type_annotation!(contextual_alias, owner_name, node, depth + 1)
+      if (alias_target = @type_aliases[alias_key]?) && alias_target != name && alias_target != alias_key
+        if use.identity?
+          validate_source_type_annotation!(alias_target, owner_name, node, depth + 1)
+        else
+          validate_source_layout_alias!(alias_key, alias_target, node, depth + 1, use)
+        end
         return
       end
       if included_name = resolve_included_type_name(name)
-        validate_source_type_annotation!(included_name, owner_name, node, depth + 1)
+        validate_source_type_annotation!(included_name, owner_name, node, depth + 1, use: use)
         return
       end
 
       # Crystal's built-in source identities exist without prelude declarations.
       # The C fallback table also contains Int, so check that identity before
       # rejecting undeclared C-only aliases such as Short and Long.
-      return if proc_literal_source_type_identity?(name)
+      if proc_literal_source_type_identity?(name)
+        validate_source_storage_identity!(name, node, use)
+        return
+      end
 
       if LIBC_TYPE_ALIASES.has_key?(name)
         raise LoweringError.new("undefined constant #{name}", node)
@@ -162323,7 +162357,7 @@ module Adamas::HIR
         if proc_literal_predefined_source_type?(resolved) && !proc_literal_source_type_identity?(name)
           raise LoweringError.new("undefined constant #{name}", node)
         end
-        validate_source_type_annotation!(resolved, owner_name, node, depth + 1)
+        validate_source_type_annotation!(resolved, owner_name, node, depth + 1, use: use)
         return
       end
 
@@ -162332,6 +162366,41 @@ module Adamas::HIR
         STDERR.puts "[SOURCE_RETURN_FLOW] stage=unresolved_type source=#{source_name} name=#{name} owner=#{owner_name || "-"} current_class=#{@current_class || "-"} current_method=#{@current_method || "-"} map=#{@type_param_map.map { |key, value| "#{key}=>#{value}" }.join(";")} depth=#{depth} location=#{location}"
       end
       raise LoweringError.new("undefined constant #{name}", node)
+    end
+
+    private def validate_source_layout_alias!(
+      name : String, target : String, node : Adamas::Compiler::Frontend::Node,
+      depth : Int32, use : SourceTypeAnnotationUse,
+    ) : Nil
+      # Normalization of an alias can erase duplicate union arms or a
+      # singleton Union application. Validate the declared operand first.
+      if source = @source_annotation_aliases[name]?
+        target = source[0]
+        owner = source[1] unless source[1].empty?
+      elsif separator = name.rindex("::")
+        owner = name[0, separator]
+      end
+      with_canonical_type_scope do
+        with_namespace_override_or_clear(owner) do
+          validate_source_type_annotation!(target, owner, node, depth, use: use)
+        end
+      end
+    end
+
+    private def validate_source_storage_identity!(
+      name : String, node : Adamas::Compiler::Frontend::Node, use : SourceTypeAnnotationUse,
+    ) : Nil
+      return unless use.union_member? || use.generic_argument?
+      identity = name.starts_with?("::") ? strip_absolute_name_prefix(name) : name
+      unstorable = if metadata = Adamas::Compiler::PredefinedSourceTypes.metadata(identity)
+                     !metadata.can_be_stored
+                   else
+                     @generic_templates.has_key?(identity) || !registered_module_type_params(identity).nil?
+                   end
+      if unstorable
+        position = use.union_member? ? "in unions" : "as generic type argument"
+        raise LoweringError.new("can't use #{identity} #{position} yet, use a more specific type", node)
+      end
     end
 
     private def next_generated_proc_function_name(prefix : String) : String

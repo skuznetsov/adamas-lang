@@ -29211,3 +29211,25 @@ changes. No stdlib edits.
   and contains no return. A later attempt reaches additional macro expansion
   calls. Check where their suspension and replay are ordered before making
   any broader normal-exit claim.
+
+### Source type admission in instance-size queries (2026-11-20)
+
+- [x] Check storage admissibility on the original components of a union or
+  generic argument, including the declarations of aliases, before resolving
+  unions for the instance layout. A bare layout operand can still name
+  Reference or Object.
+- Crystal 1.22.3 and Adamas agree on the exact-size controls and 45 invalid
+  operands in lazy and eager HIR. The parent accepts `Reference | Child`
+  after merging it to Reference. Include a lexical class named Reference
+  and a rooted alias under a nested homonym to exercise source binding.
+- Fresh S1 → S2 at source seal
+  `07ac30f2d84d40c57feb5a5955f763ca3492969c2f4ec58c1f91892c855b46dd`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (235.18s) and bundled 1.18.2 (237.09s). Neither run produces S2.
+- [ ] Admit generic applications using their resolved source declarations
+  and parsed arguments before layout interning. Current witnesses include
+  too many Array arguments, too few Hash arguments, bare Proc notation
+  grouping, and the valid application `Hash(*Tuple(Int32, UInt8))`.
+- [ ] Check metaclass arguments and constructor visibility in unevaluated
+  type expressions. Native storage for addressable Proc slots remains
+  a separate layout dependency.

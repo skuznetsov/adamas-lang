@@ -8,14 +8,15 @@ module Adamas::Compiler::PredefinedSourceTypes
     is_abstract : Bool,
     superclass_name : String?,
     type_parameters : Array(String)?,
-    non_generic_class : Bool
+    non_generic_class : Bool,
+    can_be_stored : Bool
 
   def self.metadata(name : String) : Metadata?
     case name
     when "Object"
-      class_type(nil, is_abstract: true, non_generic: true)
+      class_type(nil, is_abstract: true, non_generic: true, can_be_stored: false)
     when "Reference"
-      class_type("Object", non_generic: true)
+      class_type("Object", non_generic: true, can_be_stored: false)
     when "Value", "Struct", "Number", "Int", "Float", "Enum"
       superclass = case name
                    when "Value" then "Object"
@@ -25,7 +26,7 @@ module Adamas::Compiler::PredefinedSourceTypes
                    when "Float" then "Number"
                    else             "Value"
                    end
-      class_type(superclass, is_struct: true, is_abstract: true, non_generic: true)
+      class_type(superclass, is_struct: true, is_abstract: true, non_generic: true, can_be_stored: false)
     when "Nil", "Bool", "Char", "Symbol"
       class_type("Value", is_struct: true)
     when "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64", "Int128", "UInt128"
@@ -41,7 +42,7 @@ module Adamas::Compiler::PredefinedSourceTypes
     when "String", "Regex", "Exception"
       class_type("Reference", non_generic: true)
     when "Class"
-      class_type("Value")
+      class_type("Value", can_be_stored: false)
     when "Enumerable", "Indexable"
       module_type(["T"] of String)
     when "Array"
@@ -83,11 +84,13 @@ module Adamas::Compiler::PredefinedSourceTypes
     is_abstract : Bool = false,
     type_parameters : Array(String)? = nil,
     non_generic : Bool = false,
+    can_be_stored : Bool = true,
   ) : Metadata
-    Metadata.new(false, is_struct, is_abstract, superclass_name, type_parameters, non_generic)
+    Metadata.new(false, is_struct, is_abstract, superclass_name, type_parameters, non_generic,
+      can_be_stored && type_parameters.nil?)
   end
 
   private def self.module_type(type_parameters : Array(String)? = nil) : Metadata
-    Metadata.new(true, false, false, nil, type_parameters, false)
+    Metadata.new(true, false, false, nil, type_parameters, false, type_parameters.nil?)
   end
 end
