@@ -159801,6 +159801,25 @@ module Adamas::HIR
       array_type
     end
 
+    # The enum type of an array literal whose elements are all carriers of one
+    # enum, or nil when any element is a plain integer or another enum.
+    private def array_literal_enum_element_type(ctx : LoweringContext, element_ids : Array(ValueId), carrier_type : TypeRef) : TypeRef?
+      enum_name = nil.as(String?)
+      element_ids.each do |element_id|
+        return nil unless enum_carrier_receiver?(ctx, element_id, carrier_type)
+        element_enum = enum_value_name_for(ctx, element_id)
+        return nil unless element_enum
+        if enum_name
+          return nil unless enum_name == element_enum
+        else
+          enum_name = element_enum
+        end
+      end
+      return nil unless enum_name
+      enum_ref = enum_type_ref(enum_name)
+      enum_ref == TypeRef::VOID ? nil : enum_ref
+    end
+
     private def lower_array_literal(ctx : LoweringContext, node : Adamas::Compiler::Frontend::ArrayLiteralNode) : ValueId
       # A tuple-shaped literal with a type receiver (for example
       # `Set(String){value}`) is represented by the frontend as an
@@ -159826,7 +159845,10 @@ module Adamas::HIR
                        # Check if all elements have the same type
                        all_same = element_ids.all? { |id| ctx.type_of(id) == first_type }
                        if all_same
-                         first_type
+                         # Enum values travel as their base-integer carrier; a
+                         # literal of one enum's values is `Array(Col)`, whose
+                         # elements keep enum dispatch (`inspect` -> `Col::Red`).
+                         array_literal_enum_element_type(ctx, element_ids, first_type) || first_type
                        else
                          array_literal_element_type(element_ids.map { |id| ctx.type_of(id) }) || first_type
                        end
