@@ -1,3 +1,21 @@
+### Typed local flow and instance layout queries
+
+- [x] Preserve the concrete instance type of an initializer admitted by a
+  superclass annotation. Crystal tracks that flow type separately from the
+  declaration. Retagging the initializer's shared SSA value changed aliases,
+  `typeof`, and calls specialized on the runtime argument. The regression
+  checks direct and aliased annotations, an explicit cast, two subclasses
+  with different sizes, and class-object rejection against Crystal 1.22.3.
+  The class layout suite also passes in lazy and eager HIR, including all
+  65 invalid operand cases.
+- [ ] Check writes against the frozen annotation independently of flow.
+  Both the parent and candidate accept a sibling assignment to a local
+  declared with a concrete subclass. Crystal 1.22.3 rejects that assignment.
+- [ ] Fresh S1-to-S2 runs at source seal
+  `17c793adb4b59dfe4f29e70e8d132d1c3c8e69049448c2ea6beed95d569a375d`
+  reach the existing pending `CLI#run_check` result on installed Crystal
+  1.22.3 (207s) and bundled Crystal 1.18.2 (218s). Neither emits S2.
+
 ### String interpolation expression and delimiter ownership
 
 - [x] Parse the entire interpolation payload as an expression with assignment

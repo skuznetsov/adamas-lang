@@ -95362,16 +95362,19 @@ module Adamas::HIR
         if ctx.entry_box_required?(var_name) && !ctx.lookup_boxed_local(var_name)
           hoist_box_for_local(ctx, var_name, value_type, value) unless value_type == TypeRef::VOID
         end
-        # If the declared type is module-like and the initializer is concrete,
-        # keep the concrete type for call resolution to avoid includer heuristics.
-        if module_like_type_name?(type_name) && value_type != TypeRef::VOID
-          ctx.register_type(value, value_type)
+        # A compatible reference initializer owns the flow type of this
+        # binding. Retagging its SSA value with the declaration erases the
+        # subtype before dispatch, typeof, and source-call specialization.
+        # The value-kind check excludes class objects sharing that carrier.
+        keeps_initializer_type = module_like_type_name?(type_name) && value_type != TypeRef::VOID
+        if value_type != type_ref && receiver_repair_class_upcast?(value_type, type_ref) &&
+           !proc_annotation_has_type_literal_arm?(type_name)
+          facts = source_block_result_value_facts(ctx, value)
+          keeps_initializer_type ||= facts == [{value_type, false}]
+        end
+        if keeps_initializer_type
           update_typeof_local(var_name, value_type)
-          if concrete_name = concrete_type_name_for(value_type)
-            update_typeof_local_name(var_name, concrete_name)
-          else
-            update_typeof_local_name(var_name, type_name)
-          end
+          update_typeof_local_name(var_name, concrete_type_name_for(value_type) || type_name)
         else
           ctx.register_type(value, type_ref)
           update_typeof_local(var_name, type_ref)
