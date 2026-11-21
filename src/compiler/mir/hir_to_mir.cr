@@ -3786,7 +3786,11 @@ module Adamas
 
           # Calculate total size (struct: just ivars, class: 4-byte i32 type_id header + ivars)
           total_size = info.size.to_u64
-          alignment = info.c_alignment > 0 ? info.c_alignment.to_u32 : pointer_word_align_u32
+          is_lib_struct = info.is_struct && @hir_module.lib_structs.includes?(class_name)
+          alignment = pointer_word_align_u32
+          if info.struct_alignment > 0 && (is_lib_struct || info.struct_alignment <= pointer_word_align_u32)
+            alignment = info.struct_alignment.to_u32
+          end
 
           # Create type in registry, or canonicalize an existing placeholder.
           # Union registration runs before class registration and may seed a
@@ -3816,7 +3820,7 @@ module Adamas
           # HIR owner key. The broader helper below also accepts basename
           # matches for legacy lookups; that is unsafe when two namespaces
           # define the same short struct name.
-          mir_type.is_lib_struct = info.is_struct && @hir_module.lib_structs.includes?(class_name)
+          mir_type.is_lib_struct = is_lib_struct
 
           # Add fields (ivars)
           info.ivars.each do |ivar|

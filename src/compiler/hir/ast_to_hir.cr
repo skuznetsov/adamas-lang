@@ -1083,7 +1083,7 @@ module Adamas::HIR
   record DebugGlobalInfo, display_name : String, location : SourceLocation
 
   # Class type info (is_struct=true for value types)
-  record ClassInfo, name : String, type_ref : TypeRef, ivars : Array(IVarInfo), class_vars : Array(ClassVarInfo), size : Int32, is_struct : Bool = false, parent_name : String? = nil, c_alignment : Int32 = 0
+  record ClassInfo, name : String, type_ref : TypeRef, ivars : Array(IVarInfo), class_vars : Array(ClassVarInfo), size : Int32, is_struct : Bool = false, parent_name : String? = nil, struct_alignment : Int32 = 0
 
   # Exact source ownership for one class declaration view. A ClassNode can be
   # visible through more than one arena (for example a file arena and a
@@ -44796,7 +44796,7 @@ module Adamas::HIR
           offset,
           is_struct,
           parent_name,
-          c_alignment: existing_info.try(&.c_alignment) || 0
+          struct_alignment: existing_info.try(&.struct_alignment) || 0
         )
         probe_class_info_write("register_concrete_class.provisional", class_name, provisional_info)
         @class_info[class_name] = provisional_info
@@ -46116,7 +46116,7 @@ module Adamas::HIR
       end
       STDERR.puts "[REG_CONCRETE_PHASE] class=#{class_name} phase=after_align ivars=#{ivars.size} offset=#{offset}" if trace_concrete_phase
       final_info = ClassInfo.new(class_name, type_ref, ivars, class_vars, offset, is_struct, parent_name,
-        c_alignment: is_c_struct && is_struct ? max_align : 0)
+        struct_alignment: is_struct ? max_align : 0)
       STDERR.puts "[REG_CONCRETE_PHASE] class=#{class_name} phase=after_final_info type_id=#{type_ref.id}" if trace_concrete_phase
       bootstrap_trace_puts "[CLASS_FRONTIER] concrete_after_final_info #{class_name}" if env_has?("ADAMAS_TRACE_CLASS_FRONTIER")
       probe_class_info_write("register_concrete_class.final", class_name, final_info)
@@ -46829,8 +46829,8 @@ module Adamas::HIR
           offset = align_offset(offset, max_align)
 
           # Check if anything changed
-          c_alignment = registered_c_struct ? max_align : 0
-          changed = offset != info.size || c_alignment != info.c_alignment
+          struct_alignment = info.is_struct ? max_align : 0
+          changed = offset != info.size || struct_alignment != info.struct_alignment
           unless changed
             new_ivars.each_with_index do |iv, i|
               old_ivar = info.ivars[i]
@@ -46843,7 +46843,7 @@ module Adamas::HIR
           end
           if changed
             new_info = ClassInfo.new(info.name, info.type_ref, new_ivars, info.class_vars,
-              offset, info.is_struct, info.parent_name, c_alignment: c_alignment)
+              offset, info.is_struct, info.parent_name, struct_alignment: struct_alignment)
             probe_class_info_write("align_all_class_ivars", class_name, new_info)
             @class_info[class_name] = new_info
             @class_info_by_type_id[info.type_ref.id] = new_info
@@ -46923,7 +46923,7 @@ module Adamas::HIR
       max_align = max_ivar_alignment(new_ivars, is_c_struct, info.is_struct, class_name)
       offset = align_offset(offset, max_align)
       new_info = ClassInfo.new(info.name, info.type_ref, new_ivars, info.class_vars,
-        offset, info.is_struct, info.parent_name, c_alignment: registered_c_struct ? max_align : 0)
+        offset, info.is_struct, info.parent_name, struct_alignment: info.is_struct ? max_align : 0)
       probe_class_info_write("align_class_ivars", class_name, new_info)
       @class_info[class_name] = new_info
       @class_info_by_type_id[info.type_ref.id] = new_info
@@ -46942,7 +46942,7 @@ module Adamas::HIR
         class_info.size,
         class_info.is_struct,
         class_info.parent_name,
-        c_alignment: class_info.c_alignment
+        struct_alignment: class_info.struct_alignment
       )
       probe_class_info_write("realign_class_info_ivars", class_name, updated_info)
       @class_info[class_name] = updated_info
@@ -68039,7 +68039,16 @@ module Adamas::HIR
             end
           elsif desc.kind.struct?
             info = @class_info_by_type_id[type.id]? || @class_info[desc.name]?
-            return info.c_alignment if info && info.c_alignment > 0
+            if info && info.struct_alignment > 0
+              return info.struct_alignment if @lib_structs.includes?(info.name)
+
+              # A boxed field still needs the alignment of its pointer slot.
+              # Inline struct allocation currently guarantees word alignment.
+              if !c_context && info.size > 0 && info.struct_alignment <= pointer_word_bytes_i32 &&
+                 Adamas::LayoutContract.user_struct_inline?(info.size.to_u64, info.name)
+                return info.struct_alignment
+              end
+            end
           end
         end
         pointer_word_bytes_i32 # Pointer/reference types align to pointer size
@@ -68451,9 +68460,9 @@ module Adamas::HIR
           max_align = max_ivar_alignment(new_ivars, true, true, struct_name)
           offset = align_offset(offset, max_align)
 
-          if offsets_changed || offset != info.size || max_align != info.c_alignment
+          if offsets_changed || offset != info.size || max_align != info.struct_alignment
             new_info = ClassInfo.new(info.name, info.type_ref, new_ivars, info.class_vars,
-              offset, info.is_struct, info.parent_name, c_alignment: max_align)
+              offset, info.is_struct, info.parent_name, struct_alignment: max_align)
             probe_class_info_write("recompute_c_struct_sizes", struct_name, new_info)
             @class_info[struct_name] = new_info
             @class_info_by_type_id[info.type_ref.id] = new_info
@@ -157671,8 +157680,8 @@ module Adamas::HIR
             elsif value_type != TypeRef::VOID
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
               inline_tuple = inline_small_scalar_tuple_class_field?(value_type, class_info.is_struct, is_c_struct)
-              if inline_tuple
-                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name, inline_small_scalar_tuple: true))
+              if class_info.is_struct || inline_tuple
+                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
                 ivars << IVarInfo.new(name, value_type, new_offset, inline_small_scalar_tuple: inline_tuple)
                 class_info = realign_class_info_ivars(class_name, class_info, ivars)
                 updated = class_info.ivars[ivars.size - 1]
@@ -159304,8 +159313,8 @@ module Adamas::HIR
             elsif value_type != TypeRef::VOID
               is_c_struct = class_name.starts_with?("LibC::") || class_name.includes?("::Lib")
               inline_tuple = inline_small_scalar_tuple_class_field?(value_type, class_info.is_struct, is_c_struct)
-              if inline_tuple
-                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name, inline_small_scalar_tuple: true))
+              if class_info.is_struct || inline_tuple
+                new_offset = align_offset(class_info.size, type_alignment(value_type, is_c_struct, class_name, inline_small_scalar_tuple: inline_tuple))
                 ivars << IVarInfo.new(name, value_type, new_offset, inline_small_scalar_tuple: inline_tuple)
                 class_info = realign_class_info_ivars(class_name, class_info, ivars)
                 updated = class_info.ivars[ivars.size - 1]

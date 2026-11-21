@@ -29089,3 +29089,22 @@ changes. No stdlib edits.
   Crystal. On the parent and candidate, a reference-carrying tuple's
   pointer-read snapshot changes after a store. Measure the cost of
   materializing address-derived tuple snapshots before optimizing copies.
+
+### Natural alignment of inline user structs (2026-11-20)
+
+- [x] Publish the natural member alignment of ordinary value structs from
+  HIR registration and re-layout to the MIR type. Existing inline ivars
+  use that alignment. Boxed ivars still use their pointer-slot alignment.
+- Crystal 1.22.3 and lazy and eager HIR agree on sizes, offsets, and writes
+  through nested 4-byte- and 1-byte-aligned struct fields. The parent
+  returns 24 instead of 20 bytes for a class with three Int32s in an inline
+  field. The strict instance-size suite, packed C fields, and scalar tuple
+  StaticArray controls pass. A separate carrier check preserves the
+  existing word-sized Pointer(Pair) stride and read/write behavior.
+- Fresh S1 → S2 at source seal
+  `bd6bb4447367ab194e78d58d447f2e4c32be0789aa7403360d7776872620a15d`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (202.08s) and bundled 1.18.2 (207.48s). Neither run produces S2.
+- [ ] Qualify ordinary boxed struct ivars, alignments above the allocator's
+  pointer-word guarantee, and typed pointers into inline fields. These
+  need a storage and access contract across HIR, MIR and LLVM.
