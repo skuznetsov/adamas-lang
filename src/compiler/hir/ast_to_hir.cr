@@ -17983,6 +17983,7 @@ module Adamas::HIR
         if ivars && offset_ref
           ivar_name = (safe_slice_to_string(member.name) || "")
           ivar_type_text = (safe_slice_to_string(member.type) || "")
+          validate_numeric_source_ivar_type!(ivar_type_text, class_name, member)
           ivar_type = annotation_type_ref(ivar_type_text, class_name)
           recorded_type_text = if specialize_declared_ivar_type_params
                                  substitute_type_params_in_type_name(ivar_type_text)
@@ -18024,6 +18025,7 @@ module Adamas::HIR
           raw_name = (safe_slice_to_string(member.name) || "")
           ivar_name = raw_name.starts_with?('@') ? raw_name : "@#{raw_name}"
           declared_type_text = (safe_slice_to_string(member.declared_type) || "")
+          validate_numeric_source_ivar_type!(declared_type_text, class_name, member)
           ivar_type = annotation_type_ref(declared_type_text, class_name)
           recorded_type_text = if specialize_declared_ivar_type_params
                                  substitute_type_params_in_type_name(declared_type_text)
@@ -44266,6 +44268,7 @@ module Adamas::HIR
       ivar_name = (safe_slice_to_string(member.name) || "")
       ivar_decl = (safe_slice_to_string(member.type) || "")
       return if ivar_name.empty? || ivar_decl.empty?
+      validate_numeric_source_ivar_type!(ivar_decl, class_name, member)
       mark_declared_ivar_type(class_name, ivar_name, ivar_decl)
       ivar_type = resolve_explicit_ivar_annotation_type(ivar_decl, class_name)
 
@@ -44317,6 +44320,90 @@ module Adamas::HIR
         if debug_filter = env_get("DEBUG_CLASS_IVAR_DECL")
           if debug_filter == "1" || class_name.includes?(debug_filter)
             STDERR.puts "[IVAR_DECL] class=#{class_name} ivar=#{ivar_name} decl=#{ivar_decl} resolved=#{get_type_name_from_ref(ivar_type)} existing=(new)"
+          end
+        end
+      end
+    end
+
+    # Validate the kind of numeric bindings before annotation_type_ref creates
+    # a storage descriptor. The enclosing generic controls which argument
+    # positions accept values. A direct field, union member, or Proc argument
+    # requires a type, while a phantom parameter can retain a numeric value.
+    private def validate_numeric_source_ivar_type!(
+      source_name : String,
+      owner_name : String,
+      node : Adamas::Compiler::Frontend::Node,
+    ) : Nil
+      may_contain_integer_literal = false
+      source_name.each_byte do |byte|
+        if byte >= 48_u8 && byte <= 57_u8
+          may_contain_integer_literal = true
+          break
+        end
+      end
+      numeric_formal_used = @type_param_map.any? do |formal, actual|
+        actual != formal &&
+          contains_type_param_token?(source_name, formal) &&
+          (source_integer_type_argument?(actual) || !numeric_constant_type_arg(actual).nil?)
+      end
+      return unless may_contain_integer_literal || numeric_formal_used
+
+      validate_numeric_field_type_position!(source_name, owner_name, node)
+    end
+
+    private def source_integer_type_argument?(name : String) : Bool
+      return false if name.empty?
+      digit_index = name.byte_at(0) == 45_u8 ? 1 : 0
+      return false if digit_index == name.bytesize
+      byte = name.byte_at(digit_index)
+      byte >= 48_u8 && byte <= 57_u8 && value_literal_name?(name)
+    end
+
+    private def validate_numeric_field_type_position!(
+      source_name : String,
+      owner_name : String,
+      node : Adamas::Compiler::Frontend::Node,
+      *,
+      allows_value : Bool = false,
+    ) : Nil
+      name = strip_fully_grouped_type_name(source_name.strip)
+      name = static_array_sugar_type_name(name) || name
+      name = normalize_tuple_literal_type_name(name)
+      return if typeof_type_expression?(name)
+
+      if (binding = @type_param_map[name]?) && binding != name
+        number = source_integer_type_argument?(binding) ? binding : numeric_constant_type_arg(binding)
+      else
+        number = source_integer_type_argument?(name) ? name : nil
+      end
+      if number
+        raise LoweringError.new("expected type, not numeric argument #{number}", node) unless allows_value
+        return
+      end
+
+      if find_top_level_arrow(name) && (arguments = proc_type_argument_names(name))
+        arguments.each { |argument| validate_numeric_field_type_position!(argument, owner_name, node) }
+      elsif (members = split_union_type_name(name)).size > 1
+        members.each { |member| validate_numeric_field_type_position!(member, owner_name, node) }
+      elsif name.ends_with?('?') || name.ends_with?('*')
+        validate_numeric_field_type_position!(name[0, name.bytesize - 1], owner_name, node, allows_value: name.ends_with?('*'))
+      elsif generic = split_generic_base_and_args(name)
+        base = generic.base
+        if !base.includes?("::")
+          base = nested_type_full_name_in_namespace_chain(owner_name, base) || base
+        end
+        base = strip_absolute_name_prefix(base) if base.starts_with?("::")
+        base = resolve_type_alias_chain_no_context(base)
+        split_generic_type_args(generic.args).each_with_index do |argument, index|
+          if base == "NamedTuple" && (entry = split_named_tuple_entry(argument))
+            validate_numeric_field_type_position!(entry[1], owner_name, node)
+          else
+            argument_allows_value = case base
+                                    when "Proc", "Tuple", "Union", "NamedTuple" then false
+                                    when "StaticArray"                           then index == 1
+                                    else                                             true
+                                    end
+            validate_numeric_field_type_position!(argument, owner_name, node, allows_value: argument_allows_value)
           end
         end
       end

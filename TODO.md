@@ -29268,3 +29268,20 @@ changes. No stdlib edits.
   constructor access checks for the selected `.new`, including an allocator
   generated from a private or protected initializer. Crystal rejects an
   external `typeof(Foo.new)` when the selected constructor is private.
+
+### Integer generic bindings in field annotations (2026-11-20)
+
+- [x] Check whether an annotation position requires a type before resolving
+  its storage. An integer binding can remain a value in a phantom generic
+  argument or a StaticArray count. A direct field type and the type positions
+  of unions, tuples, and Procs require a type.
+- Crystal 1.22.3 and fresh S1 in lazy and eager HIR agree on eight exact
+  instance sizes and eleven rejections. The cases include macro-declared
+  fields, pointer syntax, and nested type positions.
+- Fresh S1 → S2 at source seal
+  `14c4bf5009445dc316489f6d01ed3fcf1c237d6f648200e3f6cce10f64b2f8ba`
+  stops at the existing pending `CLI#run_check` result on installed 1.22.3
+  (200.12s) and bundled 1.18.2 (207.07s). Neither run produces S2.
+- [ ] Retain the source kind of floating-point generic arguments. Crystal
+  accepts a fieldless `Box(3.5)` as an instance layout operand, while the
+  existing Adamas resolver reports `undefined constant 3.5`.
