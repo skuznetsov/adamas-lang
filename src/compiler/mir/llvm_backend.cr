@@ -15182,7 +15182,7 @@ module Adamas::MIR
     private def stack_alloc_storage_type(type_ref : TypeRef, size_hint : UInt64 = 0_u64) : String
       if mir_type = @module.type_registry.get(type_ref)
         if (mir_type.kind.struct? || mir_type.name.starts_with?("StaticArray(")) &&
-           mir_type.size > 0
+           (mir_type.size > 0 || mir_type.zero_sized_struct_layout)
           # V2 accesses value storage with byte-level GEPs. Use raw storage so a
           # stack alloca does not depend on a named LLVM typedef being present in
           # the initial type-definition sweep.

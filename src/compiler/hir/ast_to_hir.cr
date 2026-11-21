@@ -1083,7 +1083,12 @@ module Adamas::HIR
   record DebugGlobalInfo, display_name : String, location : SourceLocation
 
   # Class type info (is_struct=true for value types)
-  record ClassInfo, name : String, type_ref : TypeRef, ivars : Array(IVarInfo), class_vars : Array(ClassVarInfo), size : Int32, is_struct : Bool = false, parent_name : String? = nil, struct_alignment : Int32 = 0
+  record ClassInfo, name : String, type_ref : TypeRef, ivars : Array(IVarInfo), class_vars : Array(ClassVarInfo), size : Int32, is_struct : Bool = false, parent_name : String? = nil, struct_alignment : Int32 = 0 do
+    # Positive alignment distinguishes a settled empty layout from a placeholder.
+    def zero_sized_struct_layout? : Bool
+      is_struct && size == 0 && struct_alignment > 0
+    end
+  end
 
   # Exact source ownership for one class declaration view. A ClassNode can be
   # visible through more than one arena (for example a file arena and a
@@ -45169,7 +45174,7 @@ module Adamas::HIR
           offset,
           is_struct,
           parent_name,
-          struct_alignment: existing_info.try(&.struct_alignment) || 0
+          struct_alignment: existing_info && existing_info.size > 0 ? existing_info.struct_alignment : 0
         )
         probe_class_info_write("register_concrete_class.provisional", class_name, provisional_info)
         @class_info[class_name] = provisional_info
@@ -46498,6 +46503,13 @@ module Adamas::HIR
         end
         max_align = max_ivar_alignment(ivars, is_c_struct, is_struct, class_name)
         offset = align_offset(offset, max_align)
+      elsif is_struct && offset == 0 && @module.get_type_descriptor(type_ref).try(&.kind.struct?)
+        base = strip_generic_args(class_name)
+        # Predefined and compiler-provided value types can have intrinsic
+        # storage even when their source declaration has no fields.
+        unless predefined_source_namespace?(base) || base == "ReferenceStorage" || base == "NoReturn"
+          max_align = 1
+        end
       end
       STDERR.puts "[REG_CONCRETE_PHASE] class=#{class_name} phase=after_align ivars=#{ivars.size} offset=#{offset}" if trace_concrete_phase
       final_info = ClassInfo.new(class_name, type_ref, ivars, class_vars, offset, is_struct, parent_name,
@@ -67977,7 +67989,7 @@ module Adamas::HIR
         end
         # Check if it's a struct (value type) with known layout
         if info = @class_info_by_type_id[type.id]?
-          if info.is_struct && info.size > 0
+          if info.is_struct && (info.size > 0 || info.zero_sized_struct_layout?)
             @probe_branch_by_type[type.id] = "struct_by_id" if Adamas::LayoutProbe.ledger_enabled?
             if Adamas::LayoutProbe.trace_enabled? && Adamas::LayoutProbe.trace_match?(info.name)
               probe_type_size_branch("type_size.struct_by_id", type, info.name, info.size,
@@ -67990,7 +68002,7 @@ module Adamas::HIR
         type_name = get_type_name_from_ref(type)
         if type_name != "Unknown"
           if info = @class_info[type_name]?
-            if info.is_struct && info.size > 0
+            if info.is_struct && (info.size > 0 || info.zero_sized_struct_layout?)
               @probe_branch_by_type[type.id] = "struct_by_name" if Adamas::LayoutProbe.ledger_enabled?
               if Adamas::LayoutProbe.trace_enabled? && Adamas::LayoutProbe.trace_match?(type_name)
                 probe_type_size_branch("type_size.struct_by_name", type, type_name, info.size,
@@ -68032,7 +68044,7 @@ module Adamas::HIR
               end
               if performed
                 info = @class_info[type_name]? || @class_info[resolve_type_alias_chain(type_name)]?
-                if info && info.is_struct && info.size > 0
+                if info && info.is_struct && (info.size > 0 || info.zero_sized_struct_layout?)
                   @probe_branch_by_type[type.id] = "struct_on_demand" if Adamas::LayoutProbe.ledger_enabled?
                   if Adamas::LayoutProbe.trace_enabled? && Adamas::LayoutProbe.trace_match?(type_name)
                     probe_type_size_branch("type_size.struct_on_demand", type, type_name, info.size,
@@ -68427,9 +68439,11 @@ module Adamas::HIR
             if elem_align = static_array_element_alignment(desc, c_context)
               return elem_align
             end
-          elsif desc.kind.struct?
+          elsif desc.kind.struct? || desc.kind.generic?
             info = @class_info_by_type_id[type.id]? || @class_info[desc.name]?
             if info && info.struct_alignment > 0
+              return info.struct_alignment if info.zero_sized_struct_layout?
+              return pointer_word_bytes_i32 unless desc.kind.struct?
               return info.struct_alignment if @lib_structs.includes?(info.name)
 
               # A boxed field still needs the alignment of its pointer slot.

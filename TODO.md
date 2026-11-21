@@ -29596,3 +29596,21 @@ changes. No stdlib edits.
   reaches the existing pending `CLI#run_check` result on installed stdlib
   1.22.3 (201.67s) and bundled stdlib 1.18.2 (205.61s). Neither run
   produces S2.
+
+### Zero-sized nominal struct layouts (2026-11-21)
+
+- [x] Preserve completed zero-byte struct layouts and their natural alignment
+  from HIR through MIR allocation, embedded fields and typed pointer access.
+  A provisional zero size has no completed alignment and retains the ordinary
+  layout fallback.
+- Crystal 1.22.3 and fresh S1 agree in lazy and eager HIR on empty generic
+  values, aligned zero-byte members, inherited fields, pointer offsets,
+  evaluated constructors and a reopened struct that gains a nonzero field.
+  The parent reports pointer-sized empty values and overstates class sizes.
+- Fresh S1 → S2 at source seal
+  `61f540b39716effba3b892b11e5404dc6f50378222b9db62da1aebe2b7eafec8`
+  reaches the existing pending `CLI#run_check` result on installed stdlib
+  1.22.3 (222.52s) and bundled stdlib 1.18.2 (223.45s). Neither run produces S2.
+- [ ] Carry the embedded layout through fixed arrays of zero-sized elements
+  and through Tuple and NamedTuple slots. A differential layout probe still
+  reports excess array and tuple widths with the nominal struct fix.
