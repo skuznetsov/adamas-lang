@@ -123664,6 +123664,15 @@ module Adamas::HIR
               if (info = @class_info_by_type_id[receiver_type.id]?) &&
                  !(receiver_type_desc && receiver_type_desc.kind == TypeKind::Union)
                 name = info.name
+                # An enum value travels as its base-integer carrier, so the
+                # receiver type maps to `Int32`. Dispatch on the enum it denotes
+                # (`Lvl#to_s(io)`): the carrier's `Int#to_s(io, base, ...)` also
+                # appended its own defaults, which then matched no enum overload.
+                if !receiver_is_type_literal && (carrier_id = receiver_id) &&
+                   enum_carrier_receiver?(ctx, carrier_id, receiver_type) &&
+                   (carrier_enum = enum_value_name_for(ctx, carrier_id))
+                  name = carrier_enum
+                end
                 if env_get("DEBUG_CLASS_INFO_RESOLVE") && (method_name == "leap_year?" || method_name == "month_week_date" || method_name == "join" || method_name == "basename")
                   desc2 = @module.get_type_descriptor(receiver_type)
                   STDERR.puts "[CLASS_INFO_RESOLVE] name=#{name} desc=#{desc2.try(&.name)} kind=#{desc2.try(&.kind)} literal=#{receiver_is_type_literal} method=#{method_name} cls_info_has=#{@class_info.has_key?(name)}"
