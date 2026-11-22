@@ -1,3 +1,29 @@
+### Preserve the source declaration of a positional specialization
+
+- [x] Keep the selected registry key with the exact Def and arena when a
+  positional call materializes under a concrete ABI. A name-only body
+  capture reuses that key only while both registry entries still match.
+  For `SymbolCollector#handle_potential_macro_call`, the original
+  `Node` restriction and the physical `CallNode` signature identify the
+  same declaration. Losing the original key made the retry driver reject
+  its queued continuation.
+- The root-cause regression fails on the parent and passes with all 71
+  selected HIR examples. It also checks that replacing the original
+  source arena invalidates the retained registry key.
+- [ ] At source seal
+  `d4c0b109d504ab0224d7acdd0ce54c6479c63849a2cb359ef49e680374e9368f`,
+  S1 resumes `SymbolCollector#handle_class` and discharges
+  `Analyzer#collect_symbols` on installed Crystal 1.22.3 (218.76s) and
+  bundled Crystal 1.18.2 (229.30s). Both reach a later recursive dependency
+  in `TypeInferenceEngine`. The outer `CLI#run_check` suspension still
+  exits 1 on both profiles. Neither emits S2.
+- [ ] Preserve independent return seeds and forwarding operands in
+  unannotated recursive calls. A no-prelude cycle whose two direct exits
+  return `Int32` and `Symbol` prints `ISSI` with Crystal 1.22.3.
+  The parent adds `Void` to the argument of a checked consumer and
+  rejects the program. Confirm the ABI and return value together after
+  convergence. This witness is separate from the typed visitor queue.
+
 ### Exact replay of inferred keyword-only defaults
 
 - [x] Resume a named recursive source body when the original call binding
@@ -29865,9 +29891,9 @@ changes. No stdlib edits.
   `af3ca1a55f3336210598fd6f01f37dd4123505b5e0a9c234f03a68970463e9ac`
   stops at the existing pending `CLI#run_check` result with installed stdlib
   1.22.3 (208.45s) and bundled stdlib 1.18.2 (206.44s).
-- [ ] Trace the concrete `SymbolCollector#handle_class` replay through its
-  pending child demands. The original edge has an exact current invocation
-  at depth zero and still has no body after retry.
+- [x] Trace the concrete `SymbolCollector#handle_class` replay through its
+  pending child demands. See the positional specialization entry above
+  for the later verification that both profiles resume this body.
 - [ ] Isolate the unsupported inline assembly in the socket witness. The
   Scheduler fix initially exposed the `Socket::Family.from_value(Int32)`
   suspension under the outer `Etcd#put_or_get` diagnostic.

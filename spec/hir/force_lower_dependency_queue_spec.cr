@@ -101,6 +101,25 @@ class Adamas::HIR::AstToHir
     capture.binding
   end
 
+  def __test_recapture_positional_specialization(name : String) : ForceLowerReplayCallsite
+    definition = @function_defs[name]
+    arena = @function_def_arenas[name]
+    original = @module.function_by_name(name) || raise "missing specialization: #{name}"
+    argument_types = original.params.reject { |param| param.name == "self" }.map(&.type)
+    remove_hir_function(name).should be_true
+    set_function_state(name, FunctionLoweringState::Pending)
+    callsite = CallsiteArgs.new(argument_types, Array(Bool).new(argument_types.size, false), nil)
+    replay = __test_lower_and_capture_replay(name, callsite) || raise "missing replay: #{name}"
+    replay.source_def.same?(definition).should be_true
+    replay.source_arena.same?(arena).should be_true
+    replay.callsite.types.should eq(argument_types)
+    replay
+  end
+
+  def __test_replace_registered_arena(name : String) : Nil
+    @function_def_arenas[name] = __test_foreign_source_arena
+  end
+
   def __test_empty_callsite : CallsiteArgs
     CallsiteArgs.new([] of TypeRef, nil, nil)
   end
@@ -623,7 +642,60 @@ private def force_lower_registry_capture_fixture(name : String) : Adamas::HIR::A
   converter
 end
 
+private def force_lower_positional_specialization_fixture : Adamas::HIR::AstToHir
+  source = <<-CRYSTAL
+    class RegistryCaptureNode
+    end
+
+    class RegistryCaptureCall < RegistryCaptureNode
+    end
+
+    class RegistryCaptureVisitor
+      def visit(node : RegistryCaptureNode) : Int32
+        capture(node, 65)
+      end
+
+      def capture(node : RegistryCaptureNode, value : Int32) : Int32
+        value
+      end
+    end
+
+    RegistryCaptureVisitor.new.visit(RegistryCaptureCall.new)
+    CRYSTAL
+  parser = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source))
+  program = parser.parse_program
+  parser.diagnostics.should be_empty
+  arena = program.arena
+  converter = Adamas::HIR::AstToHir.new(
+    arena,
+    sources_by_arena: {arena.object_id.to_u64 => source},
+    paths_by_arena: {arena.object_id.to_u64 => "/tmp/force_lower_positional_specialization_spec.cr"},
+  )
+  converter.no_prelude = true
+  main = [] of UInt64
+  program.roots.each do |id|
+    node = arena[id]
+    if node.is_a?(Adamas::Compiler::Frontend::ClassNode)
+      converter.register_class(node)
+    else
+      main << id.index.to_u64
+    end
+  end
+  converter.lower_main(main)
+  converter
+end
+
 describe "dependency-aware exact source retry scheduling" do
+  it "captures the selected declaration after a positional argument specializes the physical body" do
+    converter = force_lower_positional_specialization_fixture
+    physical = "RegistryCaptureVisitor#capture$RegistryCaptureCall_Int32"
+    lexical = "RegistryCaptureVisitor#capture$RegistryCaptureNode_Int32"
+
+    converter.__test_recapture_positional_specialization(physical).source_registry_name.should eq(lexical)
+    converter.__test_replace_registered_arena(lexical)
+    converter.__test_recapture_positional_specialization(physical).source_registry_name.should eq(physical)
+  end
+
   it "uses the physical registry key for ordinary replay capture" do
     ordinary = force_lower_registry_capture_fixture("registry_capture_target")
     ordinary_replay = ordinary.__test_lower_and_capture_replay(

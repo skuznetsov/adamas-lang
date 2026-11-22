@@ -7467,6 +7467,7 @@ module Adamas::HIR
     @force_lower_active_replay_captures = {} of String => ForceLowerReplayCapture
     @force_lower_current_replay_capture : ForceLowerReplayCapture? = nil
     @force_lower_replay_source_bindings = {} of String => ForceLowerExactSourceBinding
+    @positional_specialization_sources = {} of String => ForceLowerExactSourceBinding
     # Replaying a consumer can discover another producer. Repeating an edge
     # or depending on an active consumer cannot advance the replay.
     @force_lower_result_suspensions = [] of {String, String}
@@ -121182,6 +121183,27 @@ module Adamas::HIR
       true
     end
 
+    # A direct positional specialization installs the selected declaration
+    # under its physical argument signature. Subsequent name-only lowering
+    # must capture the source registry entry that authorized that alias.
+    private def remember_positional_specialization_source(
+      name : String, selected_name : String, definition : Adamas::Compiler::Frontend::DefNode,
+      arena : Adamas::Compiler::Frontend::ArenaLike,
+    ) : Nil
+      return if name == selected_name || strip_type_suffix(name) != strip_type_suffix(selected_name)
+      return if current_positional_specialization_source(name)
+      source = force_lower_exact_source_binding(name, definition, definition, arena, selected_name)
+      @positional_specialization_sources[name] = source if source
+    end
+
+    private def current_positional_specialization_source(name : String) : ForceLowerExactSourceBinding?
+      source = @positional_specialization_sources[name]? || return
+      return unless @function_defs[name]?.try(&.same?(source.source_def)) == true &&
+                    @function_def_arenas[name]?.try(&.same?(source.source_arena)) == true &&
+                    force_lower_exact_source_matches?(name, source)
+      source
+    end
+
     private def same_force_lower_exact_source_binding?(
       left : ForceLowerExactSourceBinding,
       right : ForceLowerExactSourceBinding,
@@ -124291,6 +124313,13 @@ module Adamas::HIR
           raise LoweringError.new("exact source-result replay selected a different source for #{name}", replay_source.source_def)
         end
       end
+      positional_source = if replay_capture && !exact_replay_source && !callback_source_binding &&
+                             name == target_name && selected_replay_registry_name == name
+                            source = current_positional_specialization_source(name)
+                            if source && source.source_def.same?(resolved_func_def) && source.source_arena.same?(arena)
+                              source
+                            end
+                          end
       callsite_args = pop_pending_callsite_args(name, target_name)
       if filter = env_get("ADAMAS_DEBUG_SOURCE_REPLAY_INPUT")
         if name.includes?(filter)
@@ -124302,7 +124331,7 @@ module Adamas::HIR
         callsite_args = pending_callsite_args_for_def(resolved_func_def, name, target_name)
       end
       if !callsite_args && @force_lower_retry_driver_active
-        replay_source = exact_replay_source
+        replay_source = exact_replay_source || positional_source
         if !replay_source && replay_capture && name == target_name && selected_replay_registry_name == name
           candidate = ForceLowerExactSourceBinding.new(resolved_func_def, arena, selected_replay_registry_name)
           replay_source = candidate if force_lower_exact_source_matches?(name, candidate)
@@ -124975,7 +125004,7 @@ module Adamas::HIR
       # A raw callback already has a durable selected source and ABI. Retain
       # both with its callshape so a nested pending result can unwind through
       # this consumer without selecting a source or inventing a callback type.
-      capture_source = exact_replay_source ||
+      capture_source = exact_replay_source || positional_source ||
                        ForceLowerExactSourceBinding.new(resolved_func_def, arena, selected_replay_registry_name)
       if replay_capture && force_lower_exact_source_matches?(name, capture_source)
         replay_capture.source = capture_source
@@ -124991,7 +125020,7 @@ module Adamas::HIR
             copy_force_lower_callsite(callsite_args),
             force_lower_replay_entry_type_params(name, capture_source, callsite_args).dup,
             @current_namespace_override,
-            selected_replay_registry_name,
+            capture_source.source_registry_name,
             copy_initializer_callback_abi(raw_callback_abi_for(name)),
             copy_initializer_callback_source(callback_source_binding),
             capture_source,
@@ -134295,10 +134324,12 @@ module Adamas::HIR
                              @function_def_arenas[selected_name]? ||
                              @function_def_arenas[strip_type_suffix(selected_name)]? ||
                              @arena
-            set_function_def_arena(
-              mangled_method_name,
-              resolve_arena_for_def(selected_def, selected_arena),
-            )
+            retained_arena = resolve_arena_for_def(selected_def, selected_arena)
+            set_function_def_arena(mangled_method_name, retained_arena)
+            if exact_positional_source_call && !has_named_args && !allocator_explicit_new_call &&
+               selected_call_entry_origin.nil?
+              remember_positional_specialization_source(mangled_method_name, selected_name, selected_def, retained_arena)
+            end
           end
         elsif double_splat_layout_specialized && !@function_defs.has_key?(mangled_method_name)
           # Per-layout `**` specialization: bind the exact layout symbol to the
