@@ -56,6 +56,53 @@ class Adamas::HIR::AstToHir
     capture.normal_exit_body = body
     force_lower_normal_exit_current?(capture, observed, [] of ForceLowerProvisionalCall, active: false)
   end
+
+  def __test_normal_exit_after_positional_default(variant : Symbol) : Bool
+    source_name = @function_defs.keys.find(&.includes?("exit_owner_optional")) || raise "optional definition missing"
+    definition = @function_defs[source_name].not_nil!
+    arena = @function_def_arenas[source_name].not_nil!
+    target_name = "#{strip_type_suffix(source_name)}$Int32_Int32"
+    bind_exact_source_call_target(target_name, source_name, definition, arena)
+    raise "fixture did not bind a concrete specialization" if target_name == source_name
+
+    caller = Function.new(0_u32, "caller", TypeRef::INT32)
+    ctx = LoweringContext.new(caller, @module, arena)
+    args = [emit_multiple_assign_int32_literal(ctx, 4)]
+    args << emit_multiple_assign_int32_literal(ctx, 2) if variant == :fully_supplied
+    bindings = [] of SourceCallBinding
+    values, _, _ = apply_default_args(ctx, args, source_name, source_name, false, false,
+      source_binding_out: bindings)
+    binding = bindings.first
+    binding = binding.copy_with(declaration_arena: Adamas::Compiler::Frontend::AstArena.new) if variant == :foreign_arena
+    binding = binding.copy_with(supplied_types: binding.supplied_types.map { nil.as(SourceCallArgument?) }) if variant == :missing_argument
+    types = values.map { |value| ctx.type_of(value) }
+    callsite = CallsiteArgs.new(types, [false, false], nil)
+    bound_source = ForceLowerExactSourceBinding.new(definition, arena, target_name)
+    bound = ForceLowerReplayCallsite.new(definition, arena, callsite, {} of String => String, nil,
+      target_name, exact_source_binding: bound_source)
+    caller_capture = ForceLowerReplayCapture.new(caller.name, nil)
+    caller_capture.binding = bound
+    @force_lower_current_replay_capture = caller_capture
+    observed = observed_force_lower_source_call(ctx, target_name, callsite, definition, arena, source_name,
+      default_binding: binding, materialized_arguments: values).try(&.[1]) || return false
+    observed.callsite.source_binding.should be_nil
+
+    body = Function.new(0_u32, target_name, TypeRef::INT32)
+    entry = body.get_block(body.entry_block)
+    if variant == :terminal_body
+      entry.terminator = Unreachable.new
+    else
+      value = Literal.new(body.next_value_id, TypeRef::INT32, 1_i64)
+      entry.add(value)
+      entry.terminator = Return.new(value.id)
+    end
+    producer_capture = ForceLowerReplayCapture.new(target_name, nil)
+    producer_capture.binding = bound
+    producer_capture.normal_exit_body = body
+    force_lower_normal_exit_current?(producer_capture, observed, [] of ForceLowerProvisionalCall, active: false)
+  ensure
+    @force_lower_current_replay_capture = nil
+  end
 end
 
 private def normal_exit_source_owner_converter : Adamas::HIR::AstToHir
@@ -66,6 +113,10 @@ private def normal_exit_source_owner_converter : Adamas::HIR::AstToHir
 
     def exit_owner_other(value : Int32?)
       value
+    end
+
+    def exit_owner_optional(value : Int32?, other : Int32 = 1)
+      other
     end
     CRYSTAL
   program = Adamas::Compiler::Frontend::Parser.new(Adamas::Compiler::Frontend::Lexer.new(source)).parse_program
@@ -91,6 +142,17 @@ describe "checked normal exits across source registry spellings" do
   }.each do |variant|
     it "rejects #{variant.to_s.gsub('_', ' ')}" do
       normal_exit_source_owner_converter.__test_normal_exit_source_owner(variant).should be_false
+    end
+  end
+
+  it "recognizes a checked invocation with materialized optional formals" do
+    normal_exit_source_owner_converter.__test_normal_exit_after_positional_default(:defaulted).should be_true
+    normal_exit_source_owner_converter.__test_normal_exit_after_positional_default(:fully_supplied).should be_true
+  end
+
+  it "rejects an optional invocation without its source binding or a checked normal exit" do
+    [:foreign_arena, :missing_argument, :terminal_body].each do |variant|
+      normal_exit_source_owner_converter.__test_normal_exit_after_positional_default(variant).should be_false
     end
   end
 end

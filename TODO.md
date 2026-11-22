@@ -1,3 +1,24 @@
+### Checked positional defaults in discarded recursive calls
+
+- [x] Carry the exact declaration and materialized argument facts into the
+  normal-exit check for a positional call with defaults. The source binding
+  distinguishes supplied operands from evaluated defaults, even when both
+  spellings use the same ABI. The recursive call's value can be discarded
+  after its body proves a normal exit, and the call still owns a final
+  body and ABI obligation.
+- The native regression matches Crystal 1.22.3 in lazy and eager HIR with
+  explicit and omitted operands. It checks evaluation counts, the used
+  result arms, and rejection of a missing method in reachable code.
+  All 91 focused HIR examples pass.
+- [ ] At source seal
+  `4c73b391b0e2be85ab0d900aa0e6140cb214744684d81dfee60debeb8cee9630`,
+  installed Crystal 1.22.3 advances from `CLI#run_check` to a pending
+  `handle_potential_macro_call` result (195s). Bundled Crystal 1.18.2 still
+  reports `CLI#run_check` (216s). Both traces show a refused no-argument
+  `Array(T)#pop` inside the collector. The bundled run settles the
+  `EnumSymbol` pop body and then retains an unresolved collector cycle.
+  Neither run emits S2.
+
 ### Exact replay of keyword-only argument slots
 
 - [x] Replay arguments bound after a bare `*` using the selected declaration

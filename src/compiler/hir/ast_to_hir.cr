@@ -2216,7 +2216,10 @@ module Adamas::HIR
       source_registry_name : String? = nil,
       callback_abi : RawCallbackAbi? = nil,
       callback_source : RawCallbackSourceBinding? = nil,
-      exact_source_binding : ForceLowerExactSourceBinding? = nil
+      exact_source_binding : ForceLowerExactSourceBinding? = nil,
+      # This invocation checked each materialized positional operand against
+      # its selected formal, including whether the caller supplied the slot.
+      checked_positional_defaults : Bool = false
 
     # A body/layout demand retains its original source callsite too. Unlike a
     # result query, completing such a producer does not require a value result.
@@ -121287,20 +121290,23 @@ module Adamas::HIR
 
     private def ordinary_recursive_source_callsite?(
       name : String, source : ForceLowerExactSourceBinding, callsite : CallsiteArgs,
+      *, checked_positional_defaults : Bool = false,
     ) : Bool
       !!(ordinary_active_body_callsite?(callsite) && recursive_struct_result_callsite_argument_facts(callsite) &&
-         force_lower_plain_source_formals?(name, source, callsite.types.size))
+         force_lower_plain_source_formals?(name, source, callsite.types.size,
+           checked_positional_defaults: checked_positional_defaults))
     end
 
     private def force_lower_plain_source_formals?(
       name : String, source : ForceLowerExactSourceBinding, arity : Int32,
+      *, checked_positional_defaults : Bool = false,
     ) : Bool
       definition = source.source_def
       return false if source.inherited_nilary_member_alias || raw_callback_source_binding_for(name) || raw_callback_abi_for(name)
       return false unless !definition.is_abstract && definition.body && definition.forall_type_params.empty?
       params = function_param_infos(definition, source.source_arena)
       params.size == arity && params.all? do |param|
-        !param.default_value && !param.is_block && !param.is_splat && !param.is_double_splat && !named_only_separator?(param)
+        (checked_positional_defaults || !param.default_value) && ordinary_positional_formal?(param)
       end
     end
 
@@ -121332,17 +121338,23 @@ module Adamas::HIR
       return unless source.source_registry_name == binding.selected_name &&
                     source_call_binding_matches?(binding, source.source_def, source.source_arena)
       params = function_param_infos(source.source_def, source.source_arena)
-      omitted = binding.supplied_types.index(nil) || return
       return unless params.size == callsite.types.size && params.size == arguments.size &&
-                    params.size == binding.supplied_types.size && params.size == binding.defaulted_types.size &&
-                    positional_default_suffix(params, omitted, false, false)
+                    params.size == binding.supplied_types.size
+      defaults = binding.defaulted_types
+      if omitted = binding.supplied_types.index(nil)
+        return unless defaults.size == params.size && positional_default_suffix(params, omitted, false, false)
+      else
+        return unless (defaults.empty? || defaults.size == params.size) &&
+                      params.any?(&.default_value) && params.all? { |param| ordinary_positional_formal?(param) }
+      end
+      supplied_count = omitted || params.size
       facts = call_resolution_source_argument_facts(ctx, arguments, callsite.types) || return
       return unless facts.size == params.size
       return if callsite.source_argument_facts.try { |existing| existing != facts }
       binding.supplied_types.each_with_index do |supplied, index|
-        defaulted = binding.defaulted_types[index]
-        actual = index < omitted ? supplied : defaulted
-        return unless actual && (index < omitted ? defaulted.nil? : supplied.nil?)
+        defaulted = defaults[index]?
+        actual = index < supplied_count ? supplied : defaulted
+        return unless actual && (index < supplied_count ? defaulted.nil? : supplied.nil?)
         fact = facts[index] || return
         return unless source_argument_fact_matches_value?(actual, fact)
       end
@@ -121407,6 +121419,7 @@ module Adamas::HIR
       positional_evidence = if materialized_arguments && positional_argument_facts
                               observed_narrowed_positional_callsite(ctx, name, source, callsite, materialized_arguments, positional_argument_facts)
                             end
+      checked_positional_defaults = false
       evidence = if positional_evidence
                    positional_evidence
                  elsif ordinary_recursive_source_callsite?(name, source, callsite) ||
@@ -121420,12 +121433,15 @@ module Adamas::HIR
                  elsif default_binding && materialized_arguments && !source.inherited_nilary_member_alias &&
                        !raw_callback_source_binding_for(name) && !raw_callback_abi_for(name) &&
                        !definition.is_abstract && definition.body && definition.forall_type_params.empty?
-                   observed_positional_default_callsite(ctx, source, callsite, default_binding, materialized_arguments)
+                   positional_defaults = observed_positional_default_callsite(ctx, source, callsite, default_binding, materialized_arguments)
+                   checked_positional_defaults = !positional_defaults.nil? && default_binding.included_origin.nil?
+                   positional_defaults
                  end
       return unless evidence
       {name, ForceLowerReplayCallsite.new(definition, arena, copy_force_lower_callsite(evidence),
         force_lower_replay_entry_type_params(name, source, evidence).dup,
-        @current_namespace_override, source.source_registry_name, exact_source_binding: source)}
+        @current_namespace_override, source.source_registry_name, exact_source_binding: source,
+        checked_positional_defaults: checked_positional_defaults)}
     end
 
     private def retain_force_lower_provisional_call(
@@ -121470,7 +121486,8 @@ module Adamas::HIR
       return false unless selected_def.try(&.same?(definition)) == true && definition.return_type.nil?
       return false if settled_force_lower_result?(name) || source_owned_bodyless_primitive_target?(name)
       source = replay.exact_source_binding || return false
-      return false unless ordinary_recursive_source_callsite?(name, source, replay.callsite) &&
+      return false unless ordinary_recursive_source_callsite?(name, source, replay.callsite,
+                            checked_positional_defaults: replay.checked_positional_defaults) &&
                           force_lower_replay_callsite_current?(name, replay)
       missing = [] of ForceLowerProvisionalCall
       until exact_pending_body_has_normal_exit?(name, replay, missing)
@@ -121557,8 +121574,11 @@ module Adamas::HIR
       return false unless observed_source.physical_name.nil? && bound_source.physical_name.nil? &&
                           observed_source.physical_def.nil? && bound_source.physical_def.nil? &&
                           observed_source.physical_arena.nil? && bound_source.physical_arena.nil?
-      return false unless ordinary_recursive_source_callsite?(name, observed_source, observed.callsite) &&
-                          ordinary_recursive_source_callsite?(name, bound_source, bound.callsite)
+      checked_defaults = observed.checked_positional_defaults
+      return false unless ordinary_recursive_source_callsite?(name, observed_source, observed.callsite,
+                            checked_positional_defaults: checked_defaults) &&
+                          ordinary_recursive_source_callsite?(name, bound_source, bound.callsite,
+                            checked_positional_defaults: checked_defaults)
 
       normalized = bound.copy_with(source_registry_name: observed_key,
         exact_source_binding: bound_source.copy_with(source_registry_name: observed_key))
@@ -136670,7 +136690,7 @@ module Adamas::HIR
                                        (has_named_args && !named_replay_binding) || reuses_suspended_body
                                   observed_force_lower_source_call(ctx, mangled_method_name, actual_callsite,
                                     selected_call_entry_def, selected_call_entry_arena, selected_call_entry_name,
-                                    default_binding: source_default_entry ? source_call_binding : nil, materialized_arguments: args,
+                                    default_binding: source_call_binding, materialized_arguments: args,
                                     positional_argument_facts: positional_replay_facts,
                                     retain_fixed_callback: retain_fixed_callback)
                                 end
@@ -136897,10 +136917,13 @@ module Adamas::HIR
                                  !pending_method_macro_callback && exact_source_discard_result_type.nil? &&
                                  dependent_callback_return_pending.nil? && cycle_result_ticket.nil? &&
                                  !call_virtual && !has_block_call && block_id.nil? && !has_named_args &&
-                                 !has_splat && !splat_packed && !source_default_entry &&
+                                 !has_splat && !splat_packed &&
                                  generated_allocator_call_target.nil? && !allocator_explicit_new_call && method_name != "new"
                                 if observation = source_call_observation
-                                  observation if pending_discarded_source_call?(ctx, observation, mangled_method_name, selected_return_def)
+                                  if (!source_default_entry || observation[1].checked_positional_defaults) &&
+                                     pending_discarded_source_call?(ctx, observation, mangled_method_name, selected_return_def)
+                                    observation
+                                  end
                                 end
                               end
       # A checked recursive call already has both a result type and a source
@@ -146356,14 +146379,16 @@ module Adamas::HIR
     ) : Tuple(Array(DefParamInfo), Array(DefParamInfo))?
       return if has_named_args || has_block_call
       return if supplied_count < 0 || supplied_count >= params.size
-      return if params.any? do |param|
-        param.is_block || param.is_splat || param.is_double_splat || named_only_separator?(param)
-      end
+      return unless params.all? { |param| ordinary_positional_formal?(param) }
 
       omitted = params[supplied_count, params.size - supplied_count]
       return unless omitted.all? { |param| !param.default_value.nil? }
 
       {params[0, supplied_count], omitted}
+    end
+
+    private def ordinary_positional_formal?(param : DefParamInfo) : Bool
+      !param.is_block && !param.is_splat && !param.is_double_splat && !named_only_separator?(param)
     end
 
     private def source_argument_fact_matches_value?(provided : SourceCallArgument, actual : SourceCallArgument) : Bool
