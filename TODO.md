@@ -1,3 +1,20 @@
+### Exact replay of inferred keyword-only defaults
+
+- [x] Resume a named recursive source body when the original call binding
+  proves each supplied slot and each evaluated keyword-only default. Keep
+  the selected source declaration, arena, operand types, value kinds, and
+  physical signature pinned during the retry. Evaluated defaults are reused.
+- The binding regression fails on the parent. All 70 selected HIR examples
+  pass with the fix. The native regression matches Crystal 1.22.3 for
+  supplied and omitted values and the order of default side effects.
+- [ ] At source seal
+  `dacdeb2de547ceed1232e711a0daccbc476f276570fafe3173c2c622f5d98b50`,
+  the bundled Crystal 1.18.2 profile now settles both named hierarchy lookup
+  calls and progresses through `lookup_implicit_self_symbol`. Installed
+  Crystal 1.22.3 still stops on `visit -> handle_potential_macro_call`
+  (202s). The bundled profile still reports a pending `visit` (231s).
+  Both exit 1 and emit no S2.
+
 ### Normal exit from a suspended final Array iteration
 
 - [x] Preserve the reachable zero-iteration exit when lowering a final

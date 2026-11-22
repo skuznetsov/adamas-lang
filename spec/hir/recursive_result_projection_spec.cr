@@ -271,6 +271,41 @@ class Adamas::HIR::AstToHir
     result
   end
 
+  def __test_retry_independent_keyword_invocations(change : Symbol = :current) : Bool
+    name = __test_projection_method_name("keyword_retry", "RecClass")
+    producer = __test_projection_method_name("gate")
+    source = __test_projection_source(name)
+    original = @module.function_by_name(name).not_nil!
+    fact = SourceCallArgument.new(TypeRef::BOOL, false)
+    facts = Array(SourceCallArgument?).new(3, fact)
+    omitted = facts.dup
+    omitted[2] = nil
+    defaults = [nil, nil, fact] of SourceCallArgument?
+    defaults[2] = nil if change == :missing_default
+    first = SourceCallBinding.new(name, source.source_def, source.source_arena, omitted,
+      defaulted_types: defaults)
+    other_arena = change == :foreign_arena ? Adamas::Compiler::Frontend::AstArena.new : source.source_arena
+    incoming_facts = facts.dup
+    incoming_facts[2] = SourceCallArgument.new(TypeRef::BOOL, true) if change == :class_value
+    incoming_kind = [false, false, change == :class_value]
+    second = SourceCallBinding.new(name, source.source_def, other_arena, incoming_facts)
+    types = [TypeRef::BOOL, TypeRef::BOOL, TypeRef::BOOL]
+    original_call = CallsiteArgs.new(types, [false, false, false], nil, false, true, ["enabled"],
+      source_argument_facts: facts, source_binding: first)
+    labels = change == :wrong_label ? ["enabled", "unknown"] : ["enabled", "fallback"]
+    pending = CallsiteArgs.new(types, incoming_kind, nil, false, true, labels,
+      source_argument_facts: incoming_facts, source_binding: second)
+    @pending_arg_types[name] = pending
+    @force_lower_provisional_dependencies[name] = Set{producer}
+    request = ForceLowerRetryRequest.new(name, [producer], false,
+      __test_projection_replay(name, original_call), source, true)
+    result = with_force_lower_exact_source(name, source) { retry_force_lower_depth_request(request) }
+    @pending_arg_types[name]?.should eq(pending)
+    @module.function_by_name(name).not_nil!.same?(original).should eq(!result)
+    settled_force_lower_result?(name).should eq(result)
+    result
+  end
+
   def __test_advance_projected_consumer(change : Symbol) : Bool
     consumer = "RecFactory.consumer"
     first = "RecFactory.value"
@@ -1555,6 +1590,10 @@ private def recursive_projection_converter
       def consumer_for(flag : Bool)
         value_for(flag)
       end
+
+      def keyword_retry(flag : Bool, *, enabled : Bool, fallback = false) : Bool
+        flag
+      end
     end
 
     class RecTupleContext
@@ -1703,6 +1742,7 @@ private def recursive_projection_converter
     RecFactory.inferred_formal_value(false)
     RecFactory.inferred_formal_unrestricted(false)
     RecClass.new.consumer_for(false)
+    RecClass.new.keyword_retry(false, enabled: true)
     RecFactory.value_for(false)
     RecFactory.value_with_default(false)
     RecFactory.fixed_callback(false) { |flag| RecToken.new }
@@ -1804,6 +1844,13 @@ describe "source result projection inside a recursive specialization" do
       end
       projected.should be_false
       coalesces.should be_false
+    end
+  end
+
+  it "retries a body with its own checked keyword defaults while retaining a sibling invocation" do
+    recursive_projection_converter.__test_retry_independent_keyword_invocations.should be_true
+    [:missing_default, :foreign_arena, :class_value, :wrong_label].each do |change|
+      recursive_projection_converter.__test_retry_independent_keyword_invocations(change).should be_false
     end
   end
 
