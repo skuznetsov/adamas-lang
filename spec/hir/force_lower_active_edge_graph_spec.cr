@@ -579,6 +579,32 @@ class Adamas::HIR::AstToHir
     __test_try_queue_active_edge(consumer, producer, changed)
   end
 
+  def __test_queue_cycle_leaf(consumer : String, leaf : String) : Nil
+    pending = ExactResultPending.new(consumer, leaf, __test_exact_source(leaf), __test_replay_callsite(leaf))
+    request = ForceLowerSuspendedRequest.new(pending, __test_replay_callsite(consumer), false)
+    enqueue_force_lower_retry_work(request).should be_true
+    ready_suspended_source_producer?(request).should be_true
+  end
+
+  def __test_suspend_cycle_edge(consumer : String, producer : String, *, foreign : Bool = false) : Bool
+    replay = __test_replay_callsite(consumer)
+    source = __test_exact_source(producer)
+    if foreign
+      _, foreign_arena = __test_foreign_source_pair(producer)
+      source = ForceLowerExactSourceBinding.new(source.source_def, foreign_arena, producer)
+    end
+    pending = ExactResultPending.new(consumer, producer, source, __test_replay_callsite(producer))
+    capture = ForceLowerReplayCapture.new(consumer, nil)
+    capture.source = __test_exact_source(consumer)
+    capture.binding = replay
+    pending.consumer_capture = capture
+    retry_suspended_exact_result(pending, replay, 0, false)
+    true
+  rescue blocked : ExactResultPending
+    blocked.should be(pending)
+    false
+  end
+
   def __test_try_queue_edge_with_foreign_def(consumer : String, producer : String) : Bool
     source = __test_exact_source(producer)
     foreign_def, _ = __test_foreign_source_pair(producer)
@@ -859,6 +885,36 @@ describe "exact source retry graph admission" do
     converter.__test_active_edge_count("edge_diamond", "edge_right").should eq(1)
     converter.__test_active_edge_count("edge_left", "edge_shared").should eq(1)
     converter.__test_active_edge_count("edge_right", "edge_shared").should eq(1)
+    converter.__test_stop_active_edge_graph
+  end
+
+  it "returns a closed dependency to the driver while an exact producer on it can run" do
+    converter = force_lower_active_edge_graph_fixture
+    converter.__test_start_active_edge_graph
+    producer = "edge_pending_child"
+    consumer = "edge_pending_parent"
+    leaf = "edge_pending_sibling"
+    converter.__test_try_queue_active_edge(producer, consumer).should be_true
+    converter.__test_queue_cycle_leaf(producer, leaf)
+
+    converter.__test_suspend_cycle_edge(consumer, producer, foreign: true).should be_false
+    converter.__test_suspend_cycle_edge(consumer, producer).should be_true
+    converter.__test_queued_suspended_edge_count(consumer, producer).should eq(1)
+    converter.__test_provisional_dependency_names(consumer).should be_empty
+    converter.__test_queued_suspended_edge_count(producer, leaf).should eq(1)
+    converter.__test_stop_active_edge_graph
+  end
+
+  it "rejects the cycle even when a producer outside of it can run" do
+    converter = force_lower_active_edge_graph_fixture
+    converter.__test_start_active_edge_graph
+    producer = "edge_pending_child"
+    consumer = "edge_pending_parent"
+    converter.__test_try_queue_active_edge(producer, consumer).should be_true
+    converter.__test_queue_cycle_leaf("edge_shared", "edge_pending_sibling")
+
+    converter.__test_suspend_cycle_edge(consumer, producer).should be_false
+    converter.__test_queued_suspended_edge_count(consumer, producer).should eq(0)
     converter.__test_stop_active_edge_graph
   end
 

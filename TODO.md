@@ -1,3 +1,20 @@
+### Runnable producers in exact-result suspension cycles
+
+- [x] Return a new back edge to the active retry driver when the exact
+  source generation is current and another request on that cycle owns a
+  runnable producer. Retain rejection for a self edge, an unrelated ready
+  request, or a stale Def or arena. No result is published by admission.
+- The active-edge regression fails on the parent before yielding to the
+  ready producer. All 49 selected HIR examples pass with the fix.
+- [ ] At source seal
+  `a5391039197f8b765ebe99ad26a62bb25b864cac2bf908f36396c65d22a6380c`,
+  both S1-to-S2 runs resume `SymbolCollector#handle_class` after
+  `Array(ClassSymbol)#pop`. Installed Crystal 1.22.3 stops at a remaining
+  cycle through the nil-body `handle_enum` specialization (224s).
+  Bundled Crystal 1.18.2 reaches name resolution, with a blocked
+  `Hash(ClassSymbol, Nil)#entry_matches?` specialization (218s).
+  Both report a pending result from `CLI#run_check` and emit no S2.
+
 ### Checked positional defaults in discarded recursive calls
 
 - [x] Carry the exact declaration and materialized argument facts into the

@@ -119037,8 +119037,13 @@ module Adamas::HIR
         return false
       end
 
-      raise pending if consumer == producer || @force_lower_result_suspensions.includes?(edge) ||
-                       force_lower_result_suspension_would_cycle?(consumer, producer)
+      raise pending if consumer == producer || @force_lower_result_suspensions.includes?(edge)
+      if force_lower_result_suspension_would_cycle?(consumer, producer)
+        raise pending unless suspended_cycle_has_ready_source_producer?(request)
+        if env_has?("DEBUG_FORCE_LOWER_DEPTH")
+          STDERR.puts "[FORCE_LOWER_CYCLE_QUEUED] consumer=#{consumer} producer=#{producer}"
+        end
+      end
 
       while @force_lower_depth_refused.size > refused_mark
         @force_lower_depth_refused.pop
@@ -119051,6 +119056,25 @@ module Adamas::HIR
       retain_suspended_exact_parent_dependency(pending, replay) if already_driving
       raise pending unless already_driving || settled_force_lower_demand?(consumer, pending.consumer_requires_result)
       progress
+    end
+
+    # A back edge can appear while another suspension on that cycle owns a
+    # runnable producer. Give the existing driver a chance to run it before
+    # treating the graph as stuck. The cycle says nothing about result types.
+    private def suspended_cycle_has_ready_source_producer?(request : ForceLowerSuspendedRequest) : Bool
+      pending = request.pending
+      capture = pending.consumer_capture
+      return false unless @force_lower_retry_driver_active && pending.producer_replay &&
+                          capture && capture.name == request.name &&
+                          same_force_lower_replay_callsite?(capture.binding, request.replay_callsite) &&
+                          force_lower_retry_source_current?(request)
+
+      @force_lower_retry_work.any? do |queued|
+        queued.is_a?(ForceLowerSuspendedRequest) &&
+          force_lower_result_suspension_would_cycle?(queued.name, pending.producer) &&
+          force_lower_result_suspension_would_cycle?(request.name, queued.name) &&
+          ready_suspended_source_producer?(queued)
+      end
     end
 
     # Judge the Def that lowering will actually select, in the same order as
