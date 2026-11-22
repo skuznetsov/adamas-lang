@@ -1,3 +1,21 @@
+### Exact replay of keyword-only argument slots
+
+- [x] Replay arguments bound after a bare `*` using the selected declaration
+  and its checked formal slots. The separator contributes no ABI operand.
+  Calls still have to satisfy the source label and value kind of every supplied
+  slot. Crystal 1.22.3 and lazy and eager Adamas agree on the regression,
+  including a default evaluated once per omitted argument and negative cases
+  for wrong labels and operand kinds.
+- [ ] Fix source selection for a positional argument after a bare `*`.
+  Crystal 1.22.3 rejects `keyword_call(false, 9)` for
+  `def keyword_call(first : Bool, *, second : Int32 = 4)`. Adamas accepts
+  it before and after this change. Check arity and labels before defaults
+  can fill the formal slots.
+- [ ] Fresh S1-to-S2 runs at source seal
+  `29c2bd7dfece913d5b715b91cd6dd9a44ef0e106009f9ce4f6ce9e3a576b7b30`
+  reach the pending `CLI#run_check` result on installed Crystal 1.22.3
+  (423s) and bundled Crystal 1.18.2 (240s). Neither emits S2.
+
 ### Typed local flow and instance layout queries
 
 - [x] Preserve the concrete instance type of an initializer admitted by a
