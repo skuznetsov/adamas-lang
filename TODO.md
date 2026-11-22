@@ -11,8 +11,9 @@
   both S1-to-S2 runs resume `SymbolCollector#handle_class` after
   `Array(ClassSymbol)#pop`. Installed Crystal 1.22.3 stops at a remaining
   cycle through the nil-body `handle_enum` specialization (224s).
-  Bundled Crystal 1.18.2 reaches name resolution, with a blocked
-  `Hash(ClassSymbol, Nil)#entry_matches?` specialization (218s).
+  Bundled Crystal 1.18.2 resumes both `Hash(ClassSymbol, Nil)#entry_matches?`
+  overloads and `Set(ClassSymbol)#add?`. It stops with the completed
+  `NameResolver#lookup_in_class_hierarchy` body still provisional (218s).
   Both report a pending result from `CLI#run_check` and emit no S2.
 
 ### Checked positional defaults in discarded recursive calls
