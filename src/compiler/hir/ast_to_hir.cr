@@ -65739,11 +65739,13 @@ module Adamas::HIR
       ctx : LoweringContext,
       actual_values : Array(ValueId),
       arg_types : Array(TypeRef),
+      *, for_named_replay : Bool = false,
     ) : SourceCallBinding?
-      return nil unless method_forall_positional_signature?(definition)
       return nil unless arena = declaration_arena
       return nil unless source = binding
       return nil unless source_call_binding_matches?(source, definition, arena)
+      return nil unless method_forall_positional_signature?(definition) ||
+                        (for_named_replay && typed_recursive_body_formals(definition, arena, named_call: true))
       actuals = source_call_binding_actual_arguments(source)
       return nil unless actuals.size == arg_types.size && actuals.size == actual_values.size
 
@@ -115580,8 +115582,8 @@ module Adamas::HIR
       return unless replay && active_force_lower_source_current?(function.name, replay)
       return unless replay.source_def.same?(source_def) && replay.source_arena.same?(source_arena)
       return if function.return_type == TypeRef::VOID
-      params = typed_recursive_body_formals(source_def, source_arena)
       callsite = replay.callsite
+      params = typed_recursive_body_formals(source_def, source_arena, named_call: callsite.has_named_args)
       inferred_formals = params.nil?
       if params
         return unless ordinary_active_body_callsite?(callsite) ||
@@ -118811,7 +118813,7 @@ module Adamas::HIR
       return false unless pending.types == replay.callsite.types && pending.types.none? { |type| type == TypeRef::VOID }
       definition = replay.source_def
       arena = replay.source_arena
-      formals = typed_recursive_body_formals(definition, arena) || return false
+      formals = typed_recursive_body_formals(definition, arena, named_call: true) || return false
       return false unless checked_named_recursive_callsite?(name, definition, arena, pending, formals)
       function = @module.function_by_name(name) || return false
       return false if function.heap_block_param || function.params.any?(&.is_block)
@@ -120518,9 +120520,13 @@ module Adamas::HIR
     private def typed_recursive_body_formals(
       definition : Adamas::Compiler::Frontend::DefNode,
       arena : Adamas::Compiler::Frontend::ArenaLike,
+      *, named_call : Bool = false,
     ) : Array(DefParamInfo)?
       return unless definition.body && !definition.is_abstract && definition.return_type && definition.forall_type_params.empty?
       params = function_param_infos(definition, arena)
+      # The named binder maps values and defaults to parameter slots. A bare
+      # '*' limits source argument placement and occupies no runtime slot.
+      params = params.reject { |param| named_only_separator?(param) } if named_call
       return unless params.all? do |param|
         declared_type_name = param.type_annotation
         declared_type_name && declared_type_name != "_" &&
@@ -120545,14 +120551,19 @@ module Adamas::HIR
                           force_lower_exact_source_matches?(name, ForceLowerExactSourceBinding.new(definition, arena, binding.selected_name))
       return false unless params.size == callsite.types.size && params.size == binding.supplied_types.size &&
                           binding.defaulted_types.size <= params.size
+      named_only_start = function_param_infos(definition, arena).index { |param| named_only_separator?(param) }
       params.each_with_index do |param, index|
         supplied = binding.supplied_types[index]
         defaulted = binding.defaulted_types[index]?
         return false if supplied && defaulted || (!supplied && !(defaulted && param.default_value))
+        if supplied && named_only_start && index >= named_only_start
+          label = named_parameter_label(param)
+          return false unless label && labels.includes?(label)
+        end
       end
       return false unless labels.all? do |label|
         params.each_with_index.any? do |param, index|
-          label == (param.external_name || param.name || "").lchop('@') && !binding.supplied_types[index].nil?
+          named_parameter_label(param) == label && !binding.supplied_types[index].nil?
         end
       end
       !!recursive_struct_result_callsite_argument_facts(callsite)
@@ -120562,7 +120573,7 @@ module Adamas::HIR
       callsite = replay.callsite
       return !!recursive_struct_result_callsite_argument_facts(callsite) unless callsite.has_named_args
       return false unless active_force_lower_source_current?(name, replay)
-      params = typed_recursive_body_formals(replay.source_def, replay.source_arena) || return false
+      params = typed_recursive_body_formals(replay.source_def, replay.source_arena, named_call: true) || return false
       checked_named_recursive_callsite?(name, replay.source_def, replay.source_arena, callsite, params)
     end
 
@@ -121403,7 +121414,7 @@ module Adamas::HIR
                    callsite
                  elsif callsite.has_named_args && !source.inherited_nilary_member_alias &&
                        !raw_callback_source_binding_for(name) && !raw_callback_abi_for(name) &&
-                       (params = typed_recursive_body_formals(definition, arena)) &&
+                       (params = typed_recursive_body_formals(definition, arena, named_call: true)) &&
                        checked_named_recursive_callsite?(name, definition, arena, callsite, params)
                    callsite
                  elsif default_binding && materialized_arguments && !source.inherited_nilary_member_alias &&
@@ -133969,13 +133980,14 @@ module Adamas::HIR
                                  (definition = selected_call_entry_def) && (binding = source_call_binding) &&
                                  binding.selected_name == selected_call_entry_name &&
                                  (!has_named_args || source_named_entry.try { |entry| entry[1].same?(definition) && entry[0] == binding.selected_name })
-                               complete_formal_source_call_binding(binding, definition, selected_call_entry_arena, ctx, args, arg_types)
+                               complete_formal_source_call_binding(binding, definition, selected_call_entry_arena, ctx, args, arg_types,
+                                 for_named_replay: has_named_args)
                              end
       bound_recursive_facts = call_resolution_source_argument_facts(ctx, args, arg_types) if bound_recursive_call
       named_replay_binding = if has_named_args && (bound = bound_recursive_call) && bound_recursive_facts &&
                                 (callsite_source_binding.nil? || same_force_lower_source_call_binding?(callsite_source_binding, bound)) &&
                                 arg_types == callsite_arg_types && !bound.block_result && !bound.source_receiver_name &&
-                                typed_recursive_body_formals(bound.definition, bound.declaration_arena)
+                                typed_recursive_body_formals(bound.definition, bound.declaration_arena, named_call: true)
                                bound
                              end
       named_replay_facts = bound_recursive_facts if named_replay_binding
