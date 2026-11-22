@@ -1,3 +1,23 @@
+### Normal exit from a suspended final Array iteration
+
+- [x] Preserve the reachable zero-iteration exit when lowering a final
+  `Array#each` suspends in its block. The exit belongs to the exact source
+  and physical body generation. Only a caller discarding the result can use
+  this evidence. Final settlement checks the completed producer, call
+  operands, result ABI, and a real normal exit before emission.
+- The new HIR case fails on the parent without the continuation. All 72
+  selected HIR examples pass with the fix, including rejection after changing
+  the source arena, adding a following expression, or enclosing the call in
+  an ensure that can terminate.
+- [ ] At source seal
+  `7786a3982a36a73ce3ab0a0d1926d0cf183e4011dee90f00843fbe57767206ea`,
+  installed Crystal 1.22.3 (208s) and bundled Crystal 1.18.2 (218s) use the
+  checked exit in `SymbolCollector#collect_scoped_body`. The installed
+  profile advances beyond the enum dependency to
+  `visit -> handle_potential_macro_call`. The bundled profile retains a
+  provisional hierarchy lookup and reports a pending `visit` in
+  `CLI#run`. Both runs exit 1 and emit no S2.
+
 ### Runnable producers in exact-result suspension cycles
 
 - [x] Return a new back edge to the active retry driver when the exact

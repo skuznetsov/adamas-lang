@@ -2342,12 +2342,15 @@ module Adamas::HIR
       receiver : ValueId?,
       operands : Array(RecursiveStructResultOperandWitness)
 
+    private record ForceLowerTailContinuation, header : Block, branch : Branch, exit : Block
+
     private class ForceLowerReplayCapture
       property binding : ForceLowerReplayCallsite?
       property source : ForceLowerExactSourceBinding?
       property active_body : ForceLowerActiveBody?
       property retry_work_handoff : ForceLowerRetryWorkHandoff?
       property normal_exit_body : Function?
+      property normal_exit_continuation : ForceLowerTailContinuation?
       property pending_normal_exit_calls : Array(ForceLowerProvisionalCall)?
       property provisional_calls : Array(ForceLowerProvisionalCall)?
       getter name : String
@@ -121575,7 +121578,7 @@ module Adamas::HIR
       else
         return false if @module.function_by_name(capture.name) || function_state(capture.name).in_progress?
       end
-      source_checked_normal_exit?(body, missing, capture.pending_normal_exit_calls)
+      source_checked_normal_exit?(body, missing, capture.pending_normal_exit_calls, capture.normal_exit_continuation)
     end
 
     private def reconcile_normal_exit_producer_replays?(
@@ -121614,6 +121617,7 @@ module Adamas::HIR
     private def source_checked_normal_exit?(
       root : Function, missing : Array(ForceLowerProvisionalCall)? = nil,
       root_calls : Array(ForceLowerProvisionalCall)? = nil,
+      continuation : ForceLowerTailContinuation? = nil,
     ) : Bool
       # Reachability grows only from an exact entry or a call already proved to
       # return. Each suspended program point is resumed at most once.
@@ -121674,6 +121678,16 @@ module Adamas::HIR
           index += 1
         end
         next if index < block.instructions.size
+
+        if entry == start && continuation && block.same?(continuation.exit) &&
+           block.terminator.is_a?(Unreachable) && block.instructions.empty? &&
+           root.blocks[continuation.header.id]?.try(&.same?(continuation.header)) &&
+           continuation.header.terminator.same?(continuation.branch)
+          if env_has?("DEBUG_FORCE_LOWER_DEPTH")
+            STDERR.puts "[FORCE_LOWER_TAIL_NORMAL_EXIT] producer=#{root.name} block=#{block.id}"
+          end
+          return true
+        end
 
         terminator = block.terminator
         if terminator.is_a?(Return)
@@ -130748,7 +130762,7 @@ module Adamas::HIR
             if blk_node.is_a?(Adamas::Compiler::Frontend::BlockNode)
               if array_intrinsic_receiver?(ctx, receiver_id)
                 # For arrays, use dynamic size via ArraySize.
-                return lower_array_each_dynamic(ctx, receiver_id, blk_node)
+                return lower_array_each_dynamic(ctx, receiver_id, blk_node, node, expr_id, call_arena)
               end
               if hash_intrinsic_receiver?(ctx, receiver_id)
                 return lower_hash_each_dynamic(ctx, receiver_id, blk_node)
@@ -147581,11 +147595,37 @@ module Adamas::HIR
       nil_lit.id
     end
 
+    # The zero-iteration continuation of a final method expression is known
+    # before its loop body is available. The open block proves normal flow
+    # only for this source generation. The completed body still owns its
+    # result type, return instruction and callback checks.
+    private def retain_array_each_tail_continuation(
+      ctx : LoweringContext, call : Adamas::Compiler::Frontend::CallNode, call_id : ExprId,
+      call_arena : Adamas::Compiler::Frontend::ArenaLike, branch : Branch,
+    ) : Nil
+      function = ctx.function
+      capture = @force_lower_current_replay_capture || return
+      replay = capture.binding || return
+      return unless ctx.source_result_replay_parent.nil? && ctx.current_scope == function.scopes[0].id &&
+                    capture.name == function.name && capture.normal_exit_body.try(&.same?(function)) &&
+                    function_state(function.name).in_progress? && replay.source_arena.same?(call_arena) &&
+                    replay.source_def.return_type.nil?
+      return unless !call_id.invalid? && replay.source_def.body.try(&.last?) == call_id &&
+                    replay.source_arena[call_id].same?(call)
+
+      capture.normal_exit_continuation = ForceLowerTailContinuation.new(
+        ctx.get_block(ctx.current_block), branch, ctx.get_block(branch.else_block),
+      )
+    end
+
     # Dynamic array each - gets size at runtime via ArraySize
     private def lower_array_each_dynamic(
       ctx : LoweringContext,
       array_id : ValueId,
       block : Adamas::Compiler::Frontend::BlockNode,
+      call : Adamas::Compiler::Frontend::CallNode,
+      call_id : ExprId,
+      call_arena : Adamas::Compiler::Frontend::ArenaLike,
     ) : ValueId
       # Keep the binding key source-backed. A readable stale raw slice can form
       # a different Hash(String, ValueId) key than the body identifier in s2.
@@ -147654,7 +147694,9 @@ module Adamas::HIR
       # Compare: i < size
       cmp = BinaryOperation.new(ctx.next_id, TypeRef::BOOL, BinaryOp::Lt, index_phi.id, size_val.id)
       ctx.emit(cmp)
-      ctx.terminate(Branch.new(cmp.id, body_block, exit_block))
+      branch = Branch.new(cmp.id, body_block, exit_block)
+      ctx.terminate(branch)
+      retain_array_each_tail_continuation(ctx, call, call_id, call_arena, branch)
 
       # Body block
       ctx.current_block = body_block
